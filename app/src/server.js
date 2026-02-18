@@ -17,17 +17,24 @@ import {
   deleteOldCalls
 } from './db.js';
 import { buildKnowledgeBrief, getKnowledgeGraphSnapshot, getScenarioById, listDemoScenarios } from './demo-knowledge.js';
-import { parseExotelMessage } from './exotel.js';
-import { RealtimeBridge } from './realtime-bridge.js';
+import { createSessionStartFrame } from './frames.js';
+import { buildCallContext, createStageSampler, sanitizeCaller, shouldLogDebug, summarizeFrame } from './logging.js';
+import { Pipeline } from './pipeline.js';
 import { buildCallSummary, buildDemoSystemPrompt, inferOutcomeFromTranscript } from './prompt.js';
+import { RealtimeBridgeProcessor } from './processors/realtime-bridge-processor.js';
+import { ExotelSerializer } from './serializers/exotel-serializer.js';
 import { buildStructuredLeadLog, buildStructuredSummary, flattenTranscriptTurns } from './structured-log.js';
+import { CallTask } from './call-task.js';
 
-const fastify = Fastify({ logger: true });
+const fastify = Fastify({
+  logger: config.logLevel ? { level: config.logLevel } : true
+});
 
 await fastify.register(formBody);
 await fastify.register(websocketPlugin);
 
 const activeSockets = new Set();
+const callFlowDebugEnabled = shouldLogDebug(config, 'call_flow');
 
 function nowIso() {
   return new Date().toISOString();
@@ -42,6 +49,8 @@ function createCallState() {
     startedAtTs: Date.now(),
     transcriptLines: [],
     bridge: null,
+    task: null,
+    taskInitPromise: null,
     callRecordCreated: false,
     finalized: false,
     agentConfig: null
@@ -87,18 +96,78 @@ function parseClientSecretPayload(payload) {
 
 async function ensureCallRecord(callState, logger) {
   if (callState.callRecordCreated) {
+    if (callFlowDebugEnabled) {
+      logger.debug(
+        {
+          ...buildCallContext({
+            component: 'server',
+            source: 'exotel',
+            callId: callState.callId,
+            streamId: callState.streamId,
+            fromNumber: callState.fromNumber,
+            callerPolicy: config.logCallerPolicy
+          }),
+          stage: 'call_record_create_skipped'
+        },
+        'Call record creation skipped (already created)'
+      );
+    }
     return;
   }
 
   try {
+    logger.info(
+      {
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_record_create_started'
+      },
+      'Call record creation started'
+    );
+
     await createCallRecord({
       exotelCallId: callState.callId,
       fromNumber: callState.fromNumber,
       startedAt: callState.startedAtIso
     });
     callState.callRecordCreated = true;
+
+    logger.info(
+      {
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_record_create_completed'
+      },
+      'Call record creation completed'
+    );
   } catch (error) {
-    logger.error({ err: error, callId: callState.callId }, 'Unable to create call record');
+    logger.error(
+      {
+        err: error,
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_record_create_failed'
+      },
+      'Unable to create call record'
+    );
   }
 }
 
@@ -109,6 +178,47 @@ async function finalizeCall(callState, logger) {
   callState.finalized = true;
 
   try {
+    logger.info(
+      {
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_finalize_started'
+      },
+      'Call finalize started'
+    );
+
+    if (callState.taskInitPromise) {
+      await callState.taskInitPromise.catch((error) => {
+        logger.warn(
+          {
+            err: error,
+            ...buildCallContext({
+              component: 'server',
+              source: 'exotel',
+              callId: callState.callId,
+              streamId: callState.streamId,
+              fromNumber: callState.fromNumber,
+              callerPolicy: config.logCallerPolicy
+            }),
+            stage: 'task_init_incomplete_before_finalize'
+          },
+          'Task initialization did not complete before finalize'
+        );
+      });
+      callState.taskInitPromise = null;
+    }
+
+    if (callState.task) {
+      await callState.task.stop('finalize');
+      callState.task = null;
+    }
+
     if (callState.bridge) {
       callState.bridge.close();
     }
@@ -129,8 +239,40 @@ async function finalizeCall(callState, logger) {
       summary,
       transcript: config.storeTranscript ? callState.transcriptLines.join('\n') : null
     });
+
+    logger.info(
+      {
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_finalize_completed',
+        duration_sec: durationSec,
+        outcome,
+        transcript_turn_count: callState.transcriptLines.length
+      },
+      'Call finalize completed'
+    );
   } catch (error) {
-    logger.error({ err: error, callId: callState.callId }, 'Unable to finalize call');
+    logger.error(
+      {
+        err: error,
+        ...buildCallContext({
+          component: 'server',
+          source: 'exotel',
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber,
+          callerPolicy: config.logCallerPolicy
+        }),
+        stage: 'call_finalize_failed'
+      },
+      'Unable to finalize call'
+    );
   }
 }
 
@@ -546,97 +688,288 @@ fastify.get('/exotel/ws', { websocket: true }, async (connection, request) => {
   const logger = request.log;
   const socket = connection.socket;
   const callState = createCallState();
+  const shouldSampleStage = createStageSampler(config.logSampleAudioEventsEvery);
+  const serializer = new ExotelSerializer({
+    outboundEventName: config.exotelOutboundEvent,
+    logger,
+    debugEnabled: callFlowDebugEnabled,
+    callerPolicy: config.logCallerPolicy,
+    sampleAudioEvery: config.logSampleAudioEventsEvery
+  });
   activeSockets.add(socket);
 
-  logger.info({ callId: callState.callId }, 'Exotel websocket connected');
-
-  socket.on('message', async (rawMessage) => {
-    const parsed = parseExotelMessage(rawMessage);
-
-    if (parsed.kind === 'start') {
-      if (parsed.callId) {
-        callState.callId = parsed.callId;
+  const logFlow = {
+    info(stage, payload = {}, message = 'Exotel call flow') {
+      logger.info(
+        {
+          ...buildCallContext({
+            component: 'server',
+            source: 'exotel',
+            callId: callState.callId,
+            streamId: callState.streamId,
+            fromNumber: callState.fromNumber,
+            callerPolicy: config.logCallerPolicy
+          }),
+          stage,
+          ...payload
+        },
+        message
+      );
+    },
+    warn(stage, payload = {}, message = 'Exotel call flow warning') {
+      logger.warn(
+        {
+          ...buildCallContext({
+            component: 'server',
+            source: 'exotel',
+            callId: callState.callId,
+            streamId: callState.streamId,
+            fromNumber: callState.fromNumber,
+            callerPolicy: config.logCallerPolicy
+          }),
+          stage,
+          ...payload
+        },
+        message
+      );
+    },
+    error(stage, payload = {}, message = 'Exotel call flow error') {
+      logger.error(
+        {
+          ...buildCallContext({
+            component: 'server',
+            source: 'exotel',
+            callId: callState.callId,
+            streamId: callState.streamId,
+            fromNumber: callState.fromNumber,
+            callerPolicy: config.logCallerPolicy
+          }),
+          stage,
+          ...payload
+        },
+        message
+      );
+    },
+    debug(stage, payload = {}, message = 'Exotel call flow debug') {
+      if (!callFlowDebugEnabled) {
+        return;
       }
-      if (parsed.streamId) {
-        callState.streamId = parsed.streamId;
-      }
-      if (parsed.fromNumber) {
-        callState.fromNumber = parsed.fromNumber;
-      }
+      logger.debug(
+        {
+          ...buildCallContext({
+            component: 'server',
+            source: 'exotel',
+            callId: callState.callId,
+            streamId: callState.streamId,
+            fromNumber: callState.fromNumber,
+            callerPolicy: config.logCallerPolicy
+          }),
+          stage,
+          ...payload
+        },
+        message
+      );
+    }
+  };
 
-      await ensureCallRecord(callState, logger);
+  logFlow.info('ws_connected', { active_calls: activeSockets.size }, 'Exotel websocket connected');
 
+  async function ensureTask(startFrame = null) {
+    if (callState.task) {
+      logFlow.debug('task_init_skipped_existing', {}, 'Call task already initialized');
+      return;
+    }
+    if (callState.taskInitPromise) {
+      logFlow.debug('task_init_waiting', {}, 'Waiting for existing call task initialization');
+      await callState.taskInitPromise;
+      return;
+    }
+
+    callState.taskInitPromise = (async () => {
+      logFlow.info('task_init_started', {}, 'Call task initialization started');
       callState.agentConfig = await loadAgentConfigSafe(logger);
 
-      callState.bridge = new RealtimeBridge({
-        exotelSocket: socket,
+      const processor = new RealtimeBridgeProcessor({
+        socket,
+        serializer,
         callState,
         config,
         agentConfig: callState.agentConfig,
-        logger
+        logger,
+        onTranscriptFrame: () => {
+          callState.task?.touch();
+        },
+        debugEnabled: callFlowDebugEnabled,
+        sampleAudioEvery: config.logSampleAudioEventsEvery
       });
 
-      try {
-        await callState.bridge.connect();
-      } catch (error) {
-        logger.error({ err: error }, 'OpenAI bridge connection failed');
-      }
+      const pipeline = new Pipeline([processor], {
+        logger,
+        debugEnabled: callFlowDebugEnabled
+      });
 
-      return;
-    }
+      callState.task = new CallTask({
+        callId: callState.callId,
+        pipeline,
+        logger,
+        source: 'exotel',
+        debugEnabled: callFlowDebugEnabled,
+        heartbeatMs: config.callHeartbeatMs,
+        idleTimeoutMs: config.callIdleTimeoutMs,
+        idleCheckMs: config.callIdleCheckMs,
+        cancelOnIdleTimeout: true,
+        onIdleTimeout: ({ callId, idleMs }) => {
+          logFlow.warn('task_idle_timeout', { call_id: callId, idle_ms: idleMs }, 'Call idle timeout reached');
+        },
+        onError: ({ error, callId }) => {
+          logFlow.error('task_error', { err: error, call_id: callId }, 'Call task error');
+        }
+      });
 
-    if (parsed.kind === 'audio') {
-      if (parsed.streamId && !callState.streamId) {
-        callState.streamId = parsed.streamId;
-      }
-
-      if (parsed.callId && callState.callId !== parsed.callId) {
-        callState.callId = parsed.callId;
-      }
-
-      if (!callState.callRecordCreated) {
-        await ensureCallRecord(callState, logger);
-      }
-
-      if (!callState.bridge) {
-        callState.agentConfig = await loadAgentConfigSafe(logger);
-        callState.bridge = new RealtimeBridge({
-          exotelSocket: socket,
-          callState,
-          config,
-          agentConfig: callState.agentConfig,
-          logger
+      const initialFrame =
+        startFrame ||
+        createSessionStartFrame({
+          callId: callState.callId,
+          streamId: callState.streamId,
+          fromNumber: callState.fromNumber
         });
 
-        try {
-          await callState.bridge.connect();
-        } catch (error) {
-          logger.error({ err: error }, 'OpenAI bridge lazy connect failed');
-        }
-      }
+      await callState.task.start(initialFrame);
+      logFlow.info('task_init_completed', {}, 'Call task initialization completed');
+    })();
 
-      callState.bridge?.forwardCallerAudio(parsed.audioBase64);
+    try {
+      await callState.taskInitPromise;
+    } catch (error) {
+      logFlow.error('task_init_failed', { err: error }, 'Call task initialization failed');
+      throw error;
+    } finally {
+      callState.taskInitPromise = null;
+    }
+  }
+
+  function applyFrameContext(frame) {
+    if (!frame || typeof frame !== 'object') {
       return;
     }
+    const previousCallId = callState.callId;
+    const previousStreamId = callState.streamId;
+    const previousFrom = callState.fromNumber;
 
-    if (parsed.kind === 'stop') {
-      await finalizeCall(callState, logger);
-      try {
-        socket.close();
-      } catch {
-        // no-op
+    if (frame.callId) {
+      callState.callId = frame.callId;
+    }
+    if (frame.streamId) {
+      callState.streamId = frame.streamId;
+    }
+    if (frame.fromNumber) {
+      callState.fromNumber = frame.fromNumber;
+    }
+
+    if (
+      callFlowDebugEnabled &&
+      (previousCallId !== callState.callId || previousStreamId !== callState.streamId || previousFrom !== callState.fromNumber)
+    ) {
+      logFlow.debug(
+        'frame_context_updated',
+        {
+          frame_type: frame.type || 'unknown',
+          caller: sanitizeCaller(callState.fromNumber, config.logCallerPolicy)
+        },
+        'Frame context updated from incoming payload'
+      );
+    }
+  }
+
+  socket.on('message', async (rawMessage) => {
+    try {
+      const frame = await serializer.deserialize(rawMessage);
+      applyFrameContext(frame);
+
+      if (frame.type === 'input.audio') {
+        if (callFlowDebugEnabled && shouldSampleStage('server_input_audio_received')) {
+          logFlow.debug(
+            'frame_received',
+            {
+              direction: 'downstream',
+              ...summarizeFrame(frame)
+            },
+            'Received Exotel audio frame'
+          );
+        }
+      } else if (callFlowDebugEnabled) {
+        logFlow.debug(
+          'frame_received',
+          {
+            direction: 'downstream',
+            ...summarizeFrame(frame)
+          },
+          'Received Exotel frame'
+        );
       }
+
+      if (frame.type === 'session.start') {
+        logFlow.info('session_start_received', summarizeFrame(frame), 'Received Exotel session start');
+        await ensureCallRecord(callState, logger);
+        await ensureTask(frame);
+        return;
+      }
+
+      if (frame.type === 'input.audio') {
+        if (!callState.callRecordCreated) {
+          await ensureCallRecord(callState, logger);
+        }
+        await ensureTask();
+        await callState.task?.push(frame);
+        return;
+      }
+
+      if (frame.type === 'input.dtmf') {
+        logFlow.info(
+          'dtmf_received',
+          {
+            ...summarizeFrame(frame),
+            dtmf_digit: frame.digit || null
+          },
+          'Exotel DTMF input received'
+        );
+        await callState.task?.push(frame);
+        return;
+      }
+
+      if (frame.type === 'session.stop') {
+        logFlow.info('session_stop_received', summarizeFrame(frame), 'Received Exotel session stop');
+        await finalizeCall(callState, logger);
+        try {
+          socket.close();
+        } catch {
+          // no-op
+        }
+        return;
+      }
+
+      logFlow.debug('unsupported_frame_ignored', summarizeFrame(frame), 'Ignoring unsupported Exotel frame');
+    } catch (error) {
+      logFlow.error('ws_message_handling_failed', { err: error }, 'Failed handling Exotel websocket message');
     }
   });
 
-  socket.on('close', async () => {
+  socket.on('close', async (code, reasonBuffer) => {
     activeSockets.delete(socket);
     await finalizeCall(callState, logger);
-    logger.info({ callId: callState.callId }, 'Exotel websocket closed');
+    logFlow.info(
+      'ws_closed',
+      {
+        close_code: code || null,
+        close_reason: reasonBuffer ? reasonBuffer.toString() : '',
+        active_calls: activeSockets.size
+      },
+      'Exotel websocket closed'
+    );
   });
 
   socket.on('error', (error) => {
-    logger.error({ err: error, callId: callState.callId }, 'Exotel websocket error');
+    logFlow.error('ws_error', { err: error }, 'Exotel websocket error');
   });
 });
 

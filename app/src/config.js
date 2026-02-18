@@ -25,6 +25,11 @@ const cfg = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: toInt(process.env.PORT, 3002),
   publicBaseUrl: process.env.PUBLIC_BASE_URL || 'http://localhost:3002',
+  logLevel: process.env.LOG_LEVEL || '',
+  callFlowDebug: toBool(process.env.CALL_FLOW_DEBUG, false),
+  logDebugAreas: process.env.LOG_DEBUG_AREAS || '',
+  logCallerPolicy: process.env.LOG_CALLER_POLICY || 'mask',
+  logSampleAudioEventsEvery: toInt(process.env.LOG_SAMPLE_AUDIO_EVENTS_EVERY, 20),
 
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiRealtimeModel: process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-mini',
@@ -33,6 +38,9 @@ const cfg = {
   exotelAudioCodec: process.env.EXOTEL_AUDIO_CODEC || 'mulaw',
   exotelSampleRate: toInt(process.env.EXOTEL_SAMPLE_RATE, 8000),
   exotelOutboundEvent: process.env.EXOTEL_OUTBOUND_EVENT || 'media',
+  callHeartbeatMs: toInt(process.env.CALL_HEARTBEAT_MS, 10_000),
+  callIdleTimeoutMs: toInt(process.env.CALL_IDLE_TIMEOUT_MS, 5 * 60_000),
+  callIdleCheckMs: toInt(process.env.CALL_IDLE_CHECK_MS, 5_000),
 
   supabaseUrl: process.env.SUPABASE_URL || '',
   supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',

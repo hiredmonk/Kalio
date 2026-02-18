@@ -49,6 +49,14 @@ Copy `.env.local` and replace placeholders:
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `EXOTEL_*`
+- `CALL_HEARTBEAT_MS` (optional, default `10000`)
+- `CALL_IDLE_TIMEOUT_MS` (optional, default `300000`)
+- `CALL_IDLE_CHECK_MS` (optional, default `5000`)
+- `LOG_LEVEL` (optional, e.g. `info`, `debug`)
+- `CALL_FLOW_DEBUG` (optional, default `false`)
+- `LOG_DEBUG_AREAS` (optional CSV, supports `*` and `call_flow`)
+- `LOG_CALLER_POLICY` (optional: `mask`, `raw`, `none`; default `mask`)
+- `LOG_SAMPLE_AUDIO_EVENTS_EVERY` (optional, default `20`)
 
 All runtime dependencies are loaded from `.env.local` via `dotenv`.
 
