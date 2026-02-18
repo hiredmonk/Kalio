@@ -309,15 +309,9 @@ fastify.post('/api/realtime/session', async (request, reply) => {
           type: 'realtime',
           model: config.openaiRealtimeModel,
           instructions,
-          audio: {
-            input: {
-              turn_detection: { type: 'server_vad' },
-              transcription: { model: 'gpt-4o-mini-transcribe' }
-            },
-            output: {
-              voice: config.openaiVoice
-            }
-          }
+          voice: config.openaiVoice,
+          turn_detection: { type: 'server_vad' },
+          input_audio_transcription: { model: 'gpt-4o-mini-transcribe' }
         }
       })
     });

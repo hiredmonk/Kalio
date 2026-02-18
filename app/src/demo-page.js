@@ -1411,6 +1411,45 @@ export function renderDemoPage() {
       }
       maybeLogRealtimeEvent(event);
 
+      if (event.type === 'session.updated') {
+        pushDebugEvent(
+          'session.update.acknowledged',
+          {
+            turn_state: state.turnState
+          },
+          { category: 'realtime' }
+        );
+        return;
+      }
+
+      if (event.type === 'error') {
+        const errorMessage = String(event.error?.message || '');
+        if (errorMessage.toLowerCase().includes('session')) {
+          pushDebugEvent(
+            'realtime.config_error',
+            { error_message: errorMessage.slice(0, 200) },
+            { category: 'realtime', level: 'error' }
+          );
+        }
+      }
+
+      if (event.type === 'response.created') {
+        if (state.turnState === TURN_STATES.AWAITING_USER_SPEECH && !state.pendingAssistantReason) {
+          const responseId = event.response?.id || event.id || null;
+          pushDebugEvent(
+            'assistant.unexpected_response_created',
+            {
+              turn_state: state.turnState,
+              assistant_turn_seq: state.assistantTurnSeq,
+              response_id: responseId
+            },
+            { category: 'turns', level: 'warn' }
+          );
+          blockRunawayAssistant(event.type, 'unexpected_response_created', { response_id: responseId });
+        }
+        return;
+      }
+
       if (event.type === 'response.audio.delta' || event.type === 'response.output_audio.delta') {
         if (blockRunawayAssistant(event.type, 'turn_locked')) {
           return;
@@ -1545,6 +1584,41 @@ export function renderDemoPage() {
       }
     }
 
+    function sendRealtimeSessionUpdate() {
+      if (!state.dc || state.dc.readyState !== 'open') {
+        return false;
+      }
+
+      try {
+        state.dc.send(
+          JSON.stringify({
+            type: 'session.update',
+            session: {
+              type: 'realtime',
+              turn_detection: { type: 'server_vad' },
+              input_audio_transcription: { model: 'gpt-4o-mini-transcribe' }
+            }
+          })
+        );
+        pushDebugEvent(
+          'session.update.sent',
+          {
+            turn_detection: 'server_vad',
+            transcription_model: 'gpt-4o-mini-transcribe'
+          },
+          { category: 'realtime' }
+        );
+        return true;
+      } catch (error) {
+        pushDebugEvent(
+          'session.update.failed',
+          { message: String(error?.message || error) },
+          { category: 'realtime', level: 'error' }
+        );
+        return false;
+      }
+    }
+
     async function openRealtimeConnection(clientSecret, scenario) {
       pushDebugEvent(
         'realtime.connect.start',
@@ -1594,6 +1668,7 @@ export function renderDemoPage() {
 
       dc.addEventListener('open', () => {
         pushDebugEvent('data_channel.open', { label: 'oai-events' }, { category: 'realtime' });
+        sendRealtimeSessionUpdate();
         addTurn('system', 'Realtime channel connected for ' + scenario.label + '.');
         if (!state.initialGreetingSent) {
           state.initialGreetingSent = true;

@@ -40,6 +40,7 @@ test('renderDemoPage uses one-shot greeting, mic gating, and echo guard', () => 
   assert.match(html, /AWAITING_USER_SPEECH/);
   assert.match(html, /requestAssistantResponse/);
   assert.match(html, /assistant\.runaway_blocked/);
+  assert.match(html, /assistant\.unexpected_response_created/);
   assert.match(html, /assistant\.roleplay_blocked/);
   assert.match(html, /user\.turn_accepted/);
   assert.match(html, /user\.turn_rejected/);
@@ -53,6 +54,12 @@ test('renderDemoPage uses one-shot greeting, mic gating, and echo guard', () => 
   assert.match(html, /isLikelyEchoedAssistantSpeech/);
   assert.match(html, /if \(isLikelyEchoedAssistantSpeech\(event\.transcript\)\)/);
   assert.match(html, /type: 'response\.create'/);
+  assert.match(html, /type: 'session\.update'/);
+  assert.match(html, /session\.update\.sent/);
+  assert.match(html, /session\.update\.acknowledged/);
+  assert.match(html, /input_audio_transcription/);
+  assert.match(html, /type: 'realtime'/);
+  assert.match(html, /if \(event\.type === 'response\.created'\)/);
   assert.doesNotMatch(html, /Say exactly one short opening greeting for this scenario as the agent\./);
   assert.match(html, /The human always speaks as the customer, the AI only speaks as the agent\./);
   assert.doesNotMatch(html, /Start immediately with a greeting and continue scenario flow\./);
