@@ -32,27 +32,18 @@ test('buildDemoSystemPrompt enforces human-customer role boundary', () => {
   assert.match(prompt, /Open the call with this line: "Namaste, main Asha bol raha hoon Acme Realty se\."/i);
 });
 
-test('renderDemoPage uses one-shot greeting, mic gating, and echo guard', () => {
+test('renderDemoPage uses one-shot greeting with simplified auto-vad turn handling', () => {
   const html = renderDemoPage();
 
   assert.match(html, /initialGreetingSent/);
   assert.match(html, /TURN_STATES/);
   assert.match(html, /AWAITING_USER_SPEECH/);
   assert.match(html, /requestAssistantResponse/);
-  assert.match(html, /assistant\.runaway_blocked/);
-  assert.match(html, /assistant\.unexpected_response_created/);
-  assert.match(html, /assistant\.roleplay_blocked/);
+  assert.match(html, /assistant\.roleplay_marker_detected/);
   assert.match(html, /user\.turn_accepted/);
-  assert.match(html, /user\.turn_rejected/);
-  assert.match(html, /assistantAudioGateReasons/);
-  assert.match(html, /PLAYBACK_GATE_RELEASE_MS/);
-  assert.match(html, /idle_force_release/);
+  assert.match(html, /sendResponseCancel\('barge_in_user_transcript'\)/);
   assert.match(html, /copy-debug-btn/);
   assert.match(html, /debugEvents/);
-  assert.match(html, /startMicGate\('assistant_audio_playback'/);
-  assert.match(html, /stopMicGate\('assistant_audio_stream'/);
-  assert.match(html, /isLikelyEchoedAssistantSpeech/);
-  assert.match(html, /if \(isLikelyEchoedAssistantSpeech\(event\.transcript\)\)/);
   assert.match(html, /type: 'response\.create'/);
   assert.match(html, /type: 'session\.update'/);
   assert.match(html, /session\.update\.sent/);
@@ -60,6 +51,17 @@ test('renderDemoPage uses one-shot greeting, mic gating, and echo guard', () => 
   assert.match(html, /input_audio_transcription/);
   assert.match(html, /type: 'realtime'/);
   assert.match(html, /if \(event\.type === 'response\.created'\)/);
+  assert.doesNotMatch(html, /requestAssistantResponse\('after_user_transcript'\)/);
+  assert.doesNotMatch(html, /assistant\.runaway_blocked/);
+  assert.doesNotMatch(html, /assistant\.unexpected_response_created/);
+  assert.doesNotMatch(html, /assistant\.roleplay_blocked/);
+  assert.doesNotMatch(html, /user\.turn_rejected/);
+  assert.doesNotMatch(html, /assistantAudioGateReasons/);
+  assert.doesNotMatch(html, /PLAYBACK_GATE_RELEASE_MS/);
+  assert.doesNotMatch(html, /idle_force_release/);
+  assert.doesNotMatch(html, /startMicGate\('assistant_audio_playback'/);
+  assert.doesNotMatch(html, /stopMicGate\('assistant_audio_stream'/);
+  assert.doesNotMatch(html, /isLikelyEchoedAssistantSpeech/);
   assert.doesNotMatch(html, /Say exactly one short opening greeting for this scenario as the agent\./);
   assert.match(html, /The human always speaks as the customer, the AI only speaks as the agent\./);
   assert.doesNotMatch(html, /Start immediately with a greeting and continue scenario flow\./);

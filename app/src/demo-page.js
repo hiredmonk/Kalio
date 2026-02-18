@@ -500,12 +500,6 @@ export function renderDemoPage() {
 
     const DEBUG_MAX_EVENTS = 400;
     const HIGH_FREQUENCY_EVENT_SAMPLE = 25;
-    const PLAYBACK_GATE_RELEASE_MS = 2200;
-    const ASSISTANT_IDLE_FORCE_RELEASE_MS = 6000;
-    const ASSISTANT_GATE_WATCHDOG_INTERVAL_MS = 800;
-    const MIN_USER_TRANSCRIPT_CHARS = 8;
-    const MIN_USER_TRANSCRIPT_WORDS = 2;
-    const RUNAWAY_CANCEL_DEBOUNCE_MS = 900;
 
     const state = {
       scenarios: [],
@@ -525,24 +519,12 @@ export function renderDemoPage() {
       turnState: TURN_STATES.CALL_ENDED,
       pendingAssistantReason: null,
       assistantTurnSeq: 0,
-      lastAcceptedUserTurnAt: 0,
-      lastRunawayCancelAt: 0,
-      assistantAudioGateReasons: new Set(),
-      assistantAudioGateMeta: new Map(),
-      assistantPlaybackGateTimeoutId: null,
-      assistantIdleWatchdogId: null,
-      lastAssistantAudioSignalAt: 0,
-      lastMicEnabledState: null,
       realtimeDeltaEventCount: 0,
       debugEvents: [],
       debugSeq: 0,
-      recentAssistantUtterances: [],
       logRows: [],
       selectedLogCallId: null
     };
-
-    const ECHO_WINDOW_MS = 1800;
-    const MIN_ECHO_TEXT_LENGTH = 12;
 
     const transcriptEl = document.getElementById('transcript');
     const scenarioGridEl = document.getElementById('scenario-grid');
@@ -689,15 +671,6 @@ export function renderDemoPage() {
       );
     }
 
-    function isSubstantiveUserTranscript(text) {
-      const clean = String(text || '').trim();
-      if (!clean) {
-        return false;
-      }
-      const words = clean.split(/\s+/).filter(Boolean);
-      return clean.length >= MIN_USER_TRANSCRIPT_CHARS || words.length >= MIN_USER_TRANSCRIPT_WORDS;
-    }
-
     function hasAssistantRoleplayMarker(text) {
       const value = String(text || '').toLowerCase();
       if (!value) {
@@ -751,50 +724,6 @@ export function renderDemoPage() {
       }
     }
 
-    function ensureUserTurnMicReady(source) {
-      if (state.turnState !== TURN_STATES.AWAITING_USER_SPEECH) {
-        return;
-      }
-      clearMicGates('forced_unmute_turn_wait:' + String(source || 'unknown'));
-    }
-
-    function blockRunawayAssistant(eventType, reason, details) {
-      if (state.turnState !== TURN_STATES.AWAITING_USER_SPEECH) {
-        return false;
-      }
-
-      const now = Date.now();
-      if (now - state.lastRunawayCancelAt < RUNAWAY_CANCEL_DEBOUNCE_MS) {
-        return true;
-      }
-      state.lastRunawayCancelAt = now;
-
-      if (state.dc && state.dc.readyState === 'open') {
-        try {
-          state.dc.send(JSON.stringify({ type: 'response.cancel' }));
-        } catch {}
-      }
-
-      state.pendingAssistantReason = null;
-      stopMicGate('assistant_audio_stream', 'runaway_blocked');
-      stopMicGate('assistant_audio_playback', 'runaway_blocked');
-      ensureUserTurnMicReady('runaway_blocked');
-
-      pushDebugEvent(
-        reason === 'roleplay_marker' ? 'assistant.roleplay_blocked' : 'assistant.runaway_blocked',
-        {
-          event_type: eventType,
-          reason,
-          turn_state: state.turnState,
-          assistant_turn_seq: state.assistantTurnSeq,
-          ...details
-        },
-        { category: 'turns', level: 'warn' }
-      );
-
-      return true;
-    }
-
     function activeScenario() {
       return state.scenarios.find((item) => item.id === state.selectedScenarioId) || null;
     }
@@ -845,52 +774,6 @@ export function renderDemoPage() {
         state.phase === PHASES.STOPPED_UNSAVED ||
         (state.phase === PHASES.IDLE && hasViewState)
       );
-    }
-
-    function normalizeEchoText(value) {
-      return String(value || '')
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    }
-
-    function pruneRecentAssistantUtterances() {
-      const cutoff = Date.now() - ECHO_WINDOW_MS;
-      state.recentAssistantUtterances = state.recentAssistantUtterances.filter((item) => item.ts >= cutoff);
-    }
-
-    function rememberAssistantUtterance(text) {
-      const normalized = normalizeEchoText(text);
-      if (!normalized) {
-        return;
-      }
-
-      state.recentAssistantUtterances.push({
-        normalized,
-        ts: Date.now()
-      });
-      pruneRecentAssistantUtterances();
-
-      if (state.recentAssistantUtterances.length > 8) {
-        state.recentAssistantUtterances = state.recentAssistantUtterances.slice(-8);
-      }
-    }
-
-    function isLikelyEchoedAssistantSpeech(text) {
-      const normalized = normalizeEchoText(text);
-      if (!normalized || normalized.length < MIN_ECHO_TEXT_LENGTH) {
-        return false;
-      }
-
-      pruneRecentAssistantUtterances();
-      return state.recentAssistantUtterances.some((item) => {
-        return (
-          item.normalized === normalized ||
-          item.normalized.includes(normalized) ||
-          normalized.includes(item.normalized)
-        );
-      });
     }
 
     function normalizeTranscriptTurns(turns) {
@@ -1027,9 +910,6 @@ export function renderDemoPage() {
         return;
       }
       state.lastTurnKey = turnKey;
-      if (role === 'assistant') {
-        rememberAssistantUtterance(clean);
-      }
 
       state.transcriptTurns.push({
         role,
@@ -1167,11 +1047,7 @@ export function renderDemoPage() {
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
       state.assistantTurnSeq = 0;
-      state.lastAcceptedUserTurnAt = 0;
-      state.lastRunawayCancelAt = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'reset_for_new_call');
-      clearMicGates('reset_for_new_call');
-      state.recentAssistantUtterances = [];
       renderStructuredExtraction(null);
       renderTranscript();
       renderLogs(state.logRows);
@@ -1212,161 +1088,26 @@ export function renderDemoPage() {
       }
     }
 
-    function setMicTrackEnabled(enabled, source = 'gate_refresh') {
-      if (!state.micStream) {
-        return;
+    function sendResponseCancel(source = 'unknown') {
+      if (!state.dc || state.dc.readyState !== 'open') {
+        return false;
       }
-      for (const track of state.micStream.getAudioTracks()) {
-        track.enabled = enabled;
-      }
-      if (state.lastMicEnabledState !== enabled) {
-        state.lastMicEnabledState = enabled;
+
+      try {
+        state.dc.send(JSON.stringify({ type: 'response.cancel' }));
+        pushDebugEvent('response.cancel.sent', { source }, { category: 'turns' });
+        return true;
+      } catch (error) {
         pushDebugEvent(
-          'mic.track_state',
+          'response.cancel.failed',
           {
-            enabled,
             source,
-            active_gate_reasons: Array.from(state.assistantAudioGateReasons)
+            message: String(error?.message || error)
           },
-          { category: 'gates' }
+          { category: 'turns', level: 'error' }
         );
+        return false;
       }
-    }
-
-    function refreshMicGate(source = 'gate_refresh') {
-      const isAssistantSpeaking = state.assistantAudioGateReasons.size > 0;
-      setMicTrackEnabled(!isAssistantSpeaking, source);
-    }
-
-    function clearPlaybackGateTimeout() {
-      if (state.assistantPlaybackGateTimeoutId !== null) {
-        clearTimeout(state.assistantPlaybackGateTimeoutId);
-        state.assistantPlaybackGateTimeoutId = null;
-      }
-    }
-
-    function schedulePlaybackGateTimeout() {
-      clearPlaybackGateTimeout();
-      state.assistantPlaybackGateTimeoutId = setTimeout(() => {
-        state.assistantPlaybackGateTimeoutId = null;
-        if (!state.assistantAudioGateReasons.has('assistant_audio_playback')) {
-          return;
-        }
-        const idleForMs = Date.now() - state.lastAssistantAudioSignalAt;
-        if (idleForMs < PLAYBACK_GATE_RELEASE_MS) {
-          schedulePlaybackGateTimeout();
-          return;
-        }
-        stopMicGate('assistant_audio_playback', 'timeout_auto_release');
-      }, PLAYBACK_GATE_RELEASE_MS);
-    }
-
-    function markAssistantAudioSignal(source) {
-      state.lastAssistantAudioSignalAt = Date.now();
-      if (state.assistantAudioGateReasons.has('assistant_audio_playback')) {
-        schedulePlaybackGateTimeout();
-      }
-    }
-
-    function startAssistantGateWatchdog() {
-      if (state.assistantIdleWatchdogId !== null) {
-        return;
-      }
-      state.assistantIdleWatchdogId = setInterval(() => {
-        if (state.phase !== PHASES.LIVE && state.phase !== PHASES.STARTING) {
-          return;
-        }
-        if (!state.assistantAudioGateReasons.size || !state.lastAssistantAudioSignalAt) {
-          return;
-        }
-        const idleForMs = Date.now() - state.lastAssistantAudioSignalAt;
-        if (idleForMs < ASSISTANT_IDLE_FORCE_RELEASE_MS) {
-          return;
-        }
-        clearMicGates('idle_force_release');
-      }, ASSISTANT_GATE_WATCHDOG_INTERVAL_MS);
-      pushDebugEvent(
-        'gate.watchdog_started',
-        {
-          interval_ms: ASSISTANT_GATE_WATCHDOG_INTERVAL_MS,
-          idle_force_release_ms: ASSISTANT_IDLE_FORCE_RELEASE_MS
-        },
-        { category: 'gates' }
-      );
-    }
-
-    function stopAssistantGateWatchdog(source = 'manual') {
-      if (state.assistantIdleWatchdogId === null) {
-        return;
-      }
-      clearInterval(state.assistantIdleWatchdogId);
-      state.assistantIdleWatchdogId = null;
-      pushDebugEvent('gate.watchdog_stopped', { source }, { category: 'gates' });
-    }
-
-    function startMicGate(reason, source = 'event') {
-      if (!reason) {
-        return;
-      }
-      const hadReason = state.assistantAudioGateReasons.has(reason);
-      state.assistantAudioGateReasons.add(reason);
-      if (!hadReason) {
-        state.assistantAudioGateMeta.set(reason, {
-          started_at: new Date().toISOString(),
-          started_ts: Date.now(),
-          source
-        });
-        pushDebugEvent(
-          'gate.add',
-          {
-            reason,
-            source,
-            active_gate_reasons: Array.from(state.assistantAudioGateReasons)
-          },
-          { category: 'gates' }
-        );
-      }
-      refreshMicGate('gate_add:' + reason);
-    }
-
-    function stopMicGate(reason, source = 'event') {
-      if (!reason) {
-        return;
-      }
-      const hadReason = state.assistantAudioGateReasons.has(reason);
-      state.assistantAudioGateReasons.delete(reason);
-      state.assistantAudioGateMeta.delete(reason);
-      if (reason === 'assistant_audio_playback') {
-        clearPlaybackGateTimeout();
-      }
-      if (hadReason) {
-        const level = source === 'timeout_auto_release' ? 'warn' : 'info';
-        pushDebugEvent(
-          'gate.remove',
-          {
-            reason,
-            source,
-            active_gate_reasons: Array.from(state.assistantAudioGateReasons)
-          },
-          { category: 'gates', level }
-        );
-      }
-      refreshMicGate('gate_remove:' + reason);
-    }
-
-    function clearMicGates(source = 'manual') {
-      const clearedReasons = Array.from(state.assistantAudioGateReasons);
-      state.assistantAudioGateReasons.clear();
-      state.assistantAudioGateMeta.clear();
-      clearPlaybackGateTimeout();
-      if (clearedReasons.length) {
-        pushDebugEvent(
-          'gate.clear_all',
-          { source, cleared_reasons: clearedReasons },
-          { category: 'gates', level: source === 'idle_force_release' ? 'warn' : 'info' }
-        );
-      }
-      refreshMicGate('gate_clear_all');
     }
 
     function maybeLogRealtimeEvent(event) {
@@ -1431,127 +1172,84 @@ export function renderDemoPage() {
             { category: 'realtime', level: 'error' }
           );
         }
+        return;
       }
 
       if (event.type === 'response.created') {
-        if (state.turnState === TURN_STATES.AWAITING_USER_SPEECH && !state.pendingAssistantReason) {
-          const responseId = event.response?.id || event.id || null;
-          pushDebugEvent(
-            'assistant.unexpected_response_created',
-            {
-              turn_state: state.turnState,
-              assistant_turn_seq: state.assistantTurnSeq,
-              response_id: responseId
-            },
-            { category: 'turns', level: 'warn' }
-          );
-          blockRunawayAssistant(event.type, 'unexpected_response_created', { response_id: responseId });
-        }
+        setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'response_created');
         return;
       }
 
       if (event.type === 'response.audio.delta' || event.type === 'response.output_audio.delta') {
-        if (blockRunawayAssistant(event.type, 'turn_locked')) {
-          return;
+        if (state.turnState !== TURN_STATES.ASSISTANT_RESPONDING) {
+          setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'audio_delta');
         }
-        markAssistantAudioSignal('assistant_audio_delta');
-        startMicGate('assistant_audio_stream', 'realtime_audio_delta');
         return;
       }
 
       if (event.type === 'response.audio.done' || event.type === 'response.output_audio.done') {
-        stopMicGate('assistant_audio_stream', 'realtime_audio_done');
-        ensureUserTurnMicReady('audio_done');
         return;
       }
 
       if (event.type === 'response.cancelled' || event.type === 'response.failed') {
-        stopMicGate('assistant_audio_stream', event.type);
-        stopMicGate('assistant_audio_playback', event.type);
         state.pendingAssistantReason = null;
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, event.type);
-        ensureUserTurnMicReady(event.type);
         return;
       }
 
       if (event.type === 'conversation.item.input_audio_transcription.completed' && event.transcript) {
         const transcript = String(event.transcript || '').trim();
         if (!transcript) {
-          pushDebugEvent('user.turn_rejected', { reason: 'empty' }, { category: 'turns' });
-          return;
-        }
-        if (isLikelyEchoedAssistantSpeech(event.transcript)) {
-          pushDebugEvent(
-            'transcript.echo_filtered',
-            { transcript_preview: transcript.slice(0, 100) },
-            { category: 'realtime' }
-          );
-          pushDebugEvent('user.turn_rejected', { reason: 'echo_filtered' }, { category: 'turns' });
           return;
         }
 
-        if (!isSubstantiveUserTranscript(transcript)) {
-          pushDebugEvent(
-            'user.turn_rejected',
-            { reason: 'too_short', transcript_preview: transcript.slice(0, 100) },
-            { category: 'turns' }
-          );
-          return;
-        }
-
-        if (state.turnState !== TURN_STATES.AWAITING_USER_SPEECH) {
-          pushDebugEvent(
-            'user.turn_rejected',
-            { reason: 'turn_locked', turn_state: state.turnState, transcript_preview: transcript.slice(0, 100) },
-            { category: 'turns' }
-          );
-          return;
+        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING) {
+          sendResponseCancel('barge_in_user_transcript');
         }
 
         addTurn('user', transcript);
-        state.lastAcceptedUserTurnAt = Date.now();
+        setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'user_transcript_completed');
         pushDebugEvent(
           'user.turn_accepted',
           { transcript_preview: transcript.slice(0, 120) },
           { category: 'turns' }
         );
-        requestAssistantResponse('after_user_transcript');
         return;
       }
 
       if ((event.type === 'response.audio_transcript.done' || event.type === 'response.output_audio_transcript.done') && event.transcript) {
-        if (blockRunawayAssistant(event.type, 'turn_locked', { transcript_preview: String(event.transcript).slice(0, 100) })) {
-          return;
-        }
         if (hasAssistantRoleplayMarker(event.transcript)) {
-          blockRunawayAssistant(event.type, 'roleplay_marker', { transcript_preview: String(event.transcript).slice(0, 100) });
-          return;
+          pushDebugEvent(
+            'assistant.roleplay_marker_detected',
+            { transcript_preview: String(event.transcript).slice(0, 100) },
+            { category: 'turns', level: 'warn' }
+          );
         }
         addTurn('assistant', event.transcript);
         return;
       }
 
       if (event.type === 'response.text.done' && event.text) {
-        if (blockRunawayAssistant(event.type, 'turn_locked', { text_preview: String(event.text).slice(0, 100) })) {
-          return;
-        }
         if (hasAssistantRoleplayMarker(event.text)) {
-          blockRunawayAssistant(event.type, 'roleplay_marker', { text_preview: String(event.text).slice(0, 100) });
-          return;
+          pushDebugEvent(
+            'assistant.roleplay_marker_detected',
+            { text_preview: String(event.text).slice(0, 100) },
+            { category: 'turns', level: 'warn' }
+          );
         }
         addTurn('assistant', event.text);
         return;
       }
 
       if (event.type === 'response.output_item.done' && event.item) {
-        if (blockRunawayAssistant(event.type, 'turn_locked')) {
-          return;
-        }
         const lines = collectAssistantTextFromContent(event.item.content);
         for (const line of lines) {
           if (hasAssistantRoleplayMarker(line)) {
-            blockRunawayAssistant(event.type, 'roleplay_marker', { line_preview: String(line).slice(0, 100) });
-            return;
+            pushDebugEvent(
+              'assistant.roleplay_marker_detected',
+              { line_preview: String(line).slice(0, 100) },
+              { category: 'turns', level: 'warn' }
+            );
           }
           addTurn('assistant', line);
         }
@@ -1559,23 +1257,18 @@ export function renderDemoPage() {
       }
 
       if (event.type === 'response.done') {
-        const lastAssistantReason = state.pendingAssistantReason;
         state.pendingAssistantReason = null;
-        stopMicGate('assistant_audio_stream', 'response_done');
-        stopMicGate('assistant_audio_playback', 'response_done');
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'response_done');
-        ensureUserTurnMicReady('response_done');
         if (event.response && Array.isArray(event.response.output)) {
           for (const outputItem of event.response.output) {
             const lines = collectAssistantTextFromContent(outputItem.content);
             for (const line of lines) {
-              if (!lastAssistantReason && state.turnState === TURN_STATES.AWAITING_USER_SPEECH) {
-                blockRunawayAssistant(event.type, 'turn_locked', { line_preview: String(line).slice(0, 100) });
-                return;
-              }
               if (hasAssistantRoleplayMarker(line)) {
-                blockRunawayAssistant(event.type, 'roleplay_marker', { line_preview: String(line).slice(0, 100) });
-                return;
+                pushDebugEvent(
+                  'assistant.roleplay_marker_detected',
+                  { line_preview: String(line).slice(0, 100) },
+                  { category: 'turns', level: 'warn' }
+                );
               }
               addTurn('assistant', line);
             }
@@ -1638,8 +1331,6 @@ export function renderDemoPage() {
       const pc = new RTCPeerConnection();
       state.pc = pc;
       state.micStream = micStream;
-      clearMicGates('open_connection');
-      startAssistantGateWatchdog();
 
       micStream.getTracks().forEach((track) => pc.addTrack(track, micStream));
 
@@ -1653,18 +1344,6 @@ export function renderDemoPage() {
 
       const dc = pc.createDataChannel('oai-events');
       state.dc = dc;
-
-      remoteAudioEl.onplaying = () => {
-        markAssistantAudioSignal('assistant_audio_playback');
-        startMicGate('assistant_audio_playback', 'audio_element_playing');
-        schedulePlaybackGateTimeout();
-      };
-      remoteAudioEl.onpause = () => {
-        stopMicGate('assistant_audio_playback', 'audio_element_pause');
-      };
-      remoteAudioEl.onended = () => {
-        stopMicGate('assistant_audio_playback', 'audio_element_end');
-      };
 
       dc.addEventListener('open', () => {
         pushDebugEvent('data_channel.open', { label: 'oai-events' }, { category: 'realtime' });
@@ -1734,7 +1413,6 @@ export function renderDemoPage() {
 
     async function cleanupRealtime() {
       pushDebugEvent('realtime.cleanup.start', null, { category: 'lifecycle' });
-      stopAssistantGateWatchdog('cleanup');
       if (state.dc) {
         try {
           state.dc.close();
@@ -1755,18 +1433,12 @@ export function renderDemoPage() {
           track.stop();
         }
       }
-      clearMicGates('cleanup');
       state.dc = null;
       state.pc = null;
       state.micStream = null;
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
-      state.recentAssistantUtterances = [];
-      state.lastAssistantAudioSignalAt = 0;
-      state.lastMicEnabledState = null;
       state.realtimeDeltaEventCount = 0;
-      state.lastAcceptedUserTurnAt = 0;
-      state.lastRunawayCancelAt = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'cleanup');
       remoteAudioEl.onplaying = null;
       remoteAudioEl.onpause = null;
@@ -1810,10 +1482,6 @@ export function renderDemoPage() {
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
       state.assistantTurnSeq = 0;
-      state.lastAcceptedUserTurnAt = 0;
-      state.lastRunawayCancelAt = 0;
-      state.recentAssistantUtterances = [];
-      state.lastAssistantAudioSignalAt = 0;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'call_start_requested');
       renderStructuredExtraction(null);
