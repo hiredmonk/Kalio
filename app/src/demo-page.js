@@ -1288,8 +1288,12 @@ export function renderDemoPage() {
             type: 'session.update',
             session: {
               type: 'realtime',
-              turn_detection: { type: 'server_vad' },
-              input_audio_transcription: { model: 'gpt-4o-mini-transcribe' }
+              audio: {
+                input: {
+                  turn_detection: { type: 'server_vad' },
+                  transcription: { model: 'gpt-4o-mini-transcribe' }
+                }
+              }
             }
           })
         );
