@@ -1,0 +1,62 @@
+import dotenv from 'dotenv';
+
+dotenv.config({ path: process.env.ENV_FILE || '.env.local' });
+
+function toBool(value, defaultValue = false) {
+  if (value === undefined || value === null || value === '') {
+    return defaultValue;
+  }
+  return String(value).toLowerCase() === 'true';
+}
+
+function toInt(value, defaultValue) {
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) ? parsed : defaultValue;
+}
+
+function isPlaceholder(value) {
+  if (!value) {
+    return true;
+  }
+  return String(value).trim().startsWith('<') && String(value).trim().endsWith('>');
+}
+
+const cfg = {
+  nodeEnv: process.env.NODE_ENV || 'development',
+  port: toInt(process.env.PORT, 3002),
+  publicBaseUrl: process.env.PUBLIC_BASE_URL || 'http://localhost:3002',
+
+  openaiApiKey: process.env.OPENAI_API_KEY || '',
+  openaiRealtimeModel: process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-mini',
+  openaiVoice: process.env.OPENAI_VOICE || 'alloy',
+
+  exotelAudioCodec: process.env.EXOTEL_AUDIO_CODEC || 'mulaw',
+  exotelSampleRate: toInt(process.env.EXOTEL_SAMPLE_RATE, 8000),
+  exotelOutboundEvent: process.env.EXOTEL_OUTBOUND_EVENT || 'media',
+
+  supabaseUrl: process.env.SUPABASE_URL || '',
+  supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+
+  businessName: process.env.BUSINESS_NAME || 'Business',
+  agentName: process.env.AGENT_NAME || 'Kallio Agent',
+  languageMode: process.env.LANGUAGE_MODE || 'hinglish',
+  escalationNumber: process.env.ESCALATION_NUMBER || '',
+  businessHoursIst: process.env.BUSINESS_HOURS_IST || 'Mon-Sat 09:00-19:00',
+
+  storeTranscript: toBool(process.env.STORE_TRANSCRIPT, false),
+  enableRecording: toBool(process.env.ENABLE_RECORDING, false),
+  piiMasking: toBool(process.env.PII_MASKING, false),
+  logRetentionDays: toInt(process.env.LOG_RETENTION_DAYS, 30),
+
+  adminAuthEnabled: toBool(process.env.ADMIN_AUTH_ENABLED, false),
+  adminUsername: process.env.ADMIN_USERNAME || 'admin',
+  adminPassword: process.env.ADMIN_PASSWORD || '',
+
+  callbackTestNumber: process.env.CALLBACK_TEST_NUMBER || '9987034470'
+};
+
+cfg.openaiConfigured = !isPlaceholder(cfg.openaiApiKey);
+cfg.supabaseConfigured = !isPlaceholder(cfg.supabaseUrl) && !isPlaceholder(cfg.supabaseServiceRoleKey);
+
+export const config = cfg;
+export { isPlaceholder };

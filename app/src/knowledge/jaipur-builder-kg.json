@@ -1,0 +1,228 @@
+{
+  "meta": {
+    "city": "Jaipur",
+    "state": "Rajasthan",
+    "schema_version": "1.0.0",
+    "currency": "INR"
+  },
+  "nodes": [
+    {
+      "id": "project_flat_skyline",
+      "type": "Project",
+      "property_type": "flat",
+      "name": "Skyline Aaradhya Heights",
+      "location": "Jagatpura, Jaipur",
+      "price_band_lakh": "65-95",
+      "inventory_note": "2BHK and 3BHK ready-to-move options",
+      "usp": "Clubhouse + metro connectivity"
+    },
+    {
+      "id": "project_plot_greenvista",
+      "type": "Project",
+      "property_type": "plot",
+      "name": "Green Vista JDA Colony",
+      "location": "Ajmer Road Extension, Jaipur",
+      "price_band_lakh": "28-52",
+      "inventory_note": "120-240 sq yard residential plots",
+      "usp": "JDA-approved colony with wide roads"
+    },
+    {
+      "id": "amenity_clubhouse",
+      "type": "Amenity",
+      "name": "Clubhouse"
+    },
+    {
+      "id": "amenity_gym",
+      "type": "Amenity",
+      "name": "Gym"
+    },
+    {
+      "id": "amenity_park",
+      "type": "Amenity",
+      "name": "Children's Park"
+    },
+    {
+      "id": "amenity_security",
+      "type": "Amenity",
+      "name": "24x7 Security"
+    },
+    {
+      "id": "amenity_road",
+      "type": "Amenity",
+      "name": "40 ft Internal Roads"
+    },
+    {
+      "id": "amenity_streetlight",
+      "type": "Amenity",
+      "name": "Street Lighting"
+    },
+    {
+      "id": "location_jagatpura",
+      "type": "Location",
+      "name": "Jagatpura"
+    },
+    {
+      "id": "location_ajmer_road_ext",
+      "type": "Location",
+      "name": "Ajmer Road Extension"
+    },
+    {
+      "id": "policy_site_visit",
+      "type": "Policy",
+      "key": "site_visit",
+      "value": "Site visits can be scheduled between 10:00 AM and 6:00 PM IST with at least 24-hour notice."
+    },
+    {
+      "id": "policy_price_disclosure",
+      "type": "Policy",
+      "key": "price_disclosure",
+      "value": "Final price depends on inventory availability. Exact quote is confirmed by human sales team."
+    },
+    {
+      "id": "policy_docs",
+      "type": "Policy",
+      "key": "documentation",
+      "value": "For booking, buyer usually provides PAN, Aadhaar, and address proof."
+    },
+    {
+      "id": "policy_jda",
+      "type": "Policy",
+      "key": "jda_approval",
+      "value": "Plot inventory in this demo is represented as JDA-approved residential colony stock."
+    }
+  ],
+  "edges": [
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_AMENITY",
+      "to": "amenity_clubhouse"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_AMENITY",
+      "to": "amenity_gym"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_AMENITY",
+      "to": "amenity_park"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_AMENITY",
+      "to": "amenity_security"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_AMENITY",
+      "to": "amenity_road"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_AMENITY",
+      "to": "amenity_streetlight"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_AMENITY",
+      "to": "amenity_security"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "LOCATED_IN",
+      "to": "location_jagatpura"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "LOCATED_IN",
+      "to": "location_ajmer_road_ext"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_POLICY",
+      "to": "policy_site_visit"
+    },
+    {
+      "from": "project_flat_skyline",
+      "type": "HAS_POLICY",
+      "to": "policy_price_disclosure"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_POLICY",
+      "to": "policy_site_visit"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_POLICY",
+      "to": "policy_jda"
+    },
+    {
+      "from": "project_plot_greenvista",
+      "type": "HAS_POLICY",
+      "to": "policy_docs"
+    }
+  ],
+  "scenarios": {
+    "flat_outbound": {
+      "id": "flat_outbound",
+      "label": "Flat Outbound",
+      "agent_mode": "outbound_caller",
+      "direction": "outbound",
+      "property_type": "flat",
+      "opening_line": "Namaste, main {{agent_name}} bol raha hoon {{business_name}} se. Aap Jaipur mein flat options explore kar rahe the, kya abhi 2 minute baat kar sakte hain?",
+      "goal": "Qualify buyer and book a site visit callback.",
+      "required_fields": [
+        "customer_name",
+        "budget_range",
+        "timeline",
+        "next_action"
+      ]
+    },
+    "flat_inbound": {
+      "id": "flat_inbound",
+      "label": "Flat Inbound",
+      "agent_mode": "inbound_receiver",
+      "direction": "inbound",
+      "property_type": "flat",
+      "opening_line": "Namaste, aap {{business_name}} ke flat desk par connected hain. Main {{agent_name}} hoon. Aaj aapko kis type ka flat chahiye?",
+      "goal": "Capture buyer requirement and suggest best-fit flat.",
+      "required_fields": [
+        "customer_name",
+        "property_type",
+        "budget_range",
+        "timeline"
+      ]
+    },
+    "plot_outbound": {
+      "id": "plot_outbound",
+      "label": "Plot Outbound",
+      "agent_mode": "outbound_caller",
+      "direction": "outbound",
+      "property_type": "plot",
+      "opening_line": "Namaste, main {{agent_name}} bol raha hoon {{business_name}} se. JDA-approved residential plot enquiry ke liye call kar raha hoon. Kya abhi baat ho sakti hai?",
+      "goal": "Confirm plot interest, budget, and callback slot.",
+      "required_fields": [
+        "customer_name",
+        "budget_range",
+        "preferred_location",
+        "next_action"
+      ]
+    },
+    "plot_inbound": {
+      "id": "plot_inbound",
+      "label": "Plot Inbound",
+      "agent_mode": "inbound_receiver",
+      "direction": "inbound",
+      "property_type": "plot",
+      "opening_line": "Namaste, {{business_name}} plot helpdesk mein aapka swagat hai. Main {{agent_name}} hoon. Aapko JDA-approved colony mein plot chahiye?",
+      "goal": "Answer plot FAQs and move lead to visit scheduling.",
+      "required_fields": [
+        "customer_name",
+        "property_type",
+        "timeline",
+        "next_action"
+      ]
+    }
+  }
+}

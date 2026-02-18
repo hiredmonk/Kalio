@@ -1,0 +1,16 @@
+# Kallio workspace – local Codex overrides
+# Global config: ~/.codex/config.toml
+# Options here override only for this project.
+
+# model = "gpt-5.3-codex"
+# model_reasoning_effort = "high"
+# personality = "pragmatic"
+# web_search = "cached"
+
+# [tools]
+# view_image = true
+
+# Supabase MCP: run SQL and manage DB from Codex CLI (this project only)
+# Auth: run `codex mcp login supabase` once (browser)
+[mcp_servers.supabase]
+url = "https://mcp.supabase.com/mcp?project_ref=zqsvfpjrkwgdfefawuuk&read_only=false"
