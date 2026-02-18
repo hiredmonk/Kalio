@@ -2,11 +2,94 @@ import WebSocket from 'ws';
 import { createStageSampler } from './logging.js';
 import { buildSystemPrompt } from './prompt.js';
 
+const BARGE_IN_CANCEL_COOLDOWN_MS = 500;
+const DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 2500;
+const ASSISTANT_ECHO_WINDOW_MS = 2200;
+const SHORT_TRANSCRIPT_MAX_CHARS = 8;
+const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
+const TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD = 0.82;
+const GREETING_ONLY_TOKENS = new Set([
+  'hi',
+  'hello',
+  'hey',
+  'namaste',
+  'namaskar',
+  'नमस्ते',
+  'नमस्कार'
+]);
+
 function resolveOpenAIAudioFormat(codec) {
   if (codec === 'mulaw' || codec === 'g711_ulaw') {
     return 'g711_ulaw';
   }
   return 'pcm16';
+}
+
+function normalizeTranscriptForHeuristics(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeTranscript(value) {
+  const normalized = normalizeTranscriptForHeuristics(value);
+  if (!normalized) {
+    return [];
+  }
+  return normalized.split(' ').filter(Boolean);
+}
+
+function tokenJaccardSimilarity(aText, bText) {
+  const aTokens = new Set(tokenizeTranscript(aText));
+  const bTokens = new Set(tokenizeTranscript(bText));
+  if (!aTokens.size || !bTokens.size) {
+    return 0;
+  }
+  let overlap = 0;
+  for (const token of aTokens) {
+    if (bTokens.has(token)) {
+      overlap += 1;
+    }
+  }
+  const union = aTokens.size + bTokens.size - overlap;
+  if (!union) {
+    return 0;
+  }
+  return overlap / union;
+}
+
+function isShortGreetingTranscript(normalizedTranscript) {
+  const normalized = normalizeTranscriptForHeuristics(normalizedTranscript);
+  if (!normalized) {
+    return false;
+  }
+  const tokens = normalized.split(' ').filter(Boolean);
+  if (!tokens.length || tokens.length > 3) {
+    return false;
+  }
+  if (normalized.length > SHORT_TRANSCRIPT_MAX_CHARS && tokens.length > SHORT_TRANSCRIPT_MAX_TOKENS) {
+    return false;
+  }
+  return tokens.every((token) => GREETING_ONLY_TOKENS.has(token));
+}
+
+function extractResponseId(event) {
+  if (!event || typeof event !== 'object') {
+    return null;
+  }
+  if (typeof event.response_id === 'string' && event.response_id.trim()) {
+    return event.response_id.trim();
+  }
+  if (event.response && typeof event.response.id === 'string' && event.response.id.trim()) {
+    return event.response.id.trim();
+  }
+  if (event.item && typeof event.item.response_id === 'string' && event.item.response_id.trim()) {
+    return event.item.response_id.trim();
+  }
+  return null;
 }
 
 export class RealtimeBridge {
@@ -32,6 +115,157 @@ export class RealtimeBridge {
     this.openaiSocket = null;
     this.open = false;
     this.aiSpeaking = false;
+    this.responseSeq = 0;
+    this.activeResponseId = null;
+    this.activeResponseStartedAtMs = null;
+    this.cancelInFlight = false;
+    this.lastCancelAtMs = 0;
+    this.lastAssistantTranscriptNormalized = '';
+    this.lastAssistantTranscriptAtMs = 0;
+    this.lastAcceptedUserTranscriptNormalized = '';
+    this.lastAcceptedUserTranscriptAtMs = 0;
+  }
+
+  markResponseActive(event, reason) {
+    const eventResponseId = extractResponseId(event);
+    if (eventResponseId) {
+      this.activeResponseId = eventResponseId;
+    } else if (!this.activeResponseId) {
+      this.responseSeq += 1;
+      this.activeResponseId = `bridge_response_${this.responseSeq}`;
+    }
+    this.activeResponseStartedAtMs = Date.now();
+    this.cancelInFlight = false;
+    if (this.debugEnabled) {
+      this.logger?.debug?.(
+        {
+          component: 'realtime_bridge',
+          stage: 'openai_response_active',
+          call_id: this.callState.callId,
+          stream_id: this.callState.streamId || null,
+          response_id: this.activeResponseId,
+          reason: reason || null
+        },
+        'Marked OpenAI response as active'
+      );
+    }
+  }
+
+  clearActiveResponse(reason) {
+    const responseId = this.activeResponseId;
+    this.activeResponseId = null;
+    this.activeResponseStartedAtMs = null;
+    this.cancelInFlight = false;
+    this.aiSpeaking = false;
+    if (this.debugEnabled) {
+      this.logger?.debug?.(
+        {
+          component: 'realtime_bridge',
+          stage: 'openai_response_inactive',
+          call_id: this.callState.callId,
+          stream_id: this.callState.streamId || null,
+          response_id: responseId,
+          reason: reason || null
+        },
+        'Marked OpenAI response as inactive'
+      );
+    }
+  }
+
+  rememberAssistantTranscript(text) {
+    const normalized = normalizeTranscriptForHeuristics(text);
+    if (!normalized) {
+      return;
+    }
+    this.lastAssistantTranscriptNormalized = normalized;
+    this.lastAssistantTranscriptAtMs = Date.now();
+  }
+
+  shouldAcceptUserTranscript(transcript) {
+    const normalized = normalizeTranscriptForHeuristics(transcript);
+    if (!normalized) {
+      return { accepted: false, reason: 'empty_transcript', normalized };
+    }
+
+    const now = Date.now();
+    const isAssistantActive = Boolean(this.activeResponseId) || this.aiSpeaking;
+    if (isAssistantActive) {
+      if (isShortGreetingTranscript(normalized)) {
+        return { accepted: false, reason: 'short_greeting_during_assistant', normalized };
+      }
+      const assistantWindowOpen =
+        this.lastAssistantTranscriptAtMs > 0 &&
+        now - this.lastAssistantTranscriptAtMs <= ASSISTANT_ECHO_WINDOW_MS;
+      if (assistantWindowOpen) {
+        const similarity = tokenJaccardSimilarity(normalized, this.lastAssistantTranscriptNormalized);
+        if (similarity >= TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD) {
+          return { accepted: false, reason: 'likely_assistant_echo', normalized };
+        }
+      }
+    }
+
+    const duplicateRecentlyAccepted =
+      this.lastAcceptedUserTranscriptNormalized &&
+      this.lastAcceptedUserTranscriptNormalized === normalized &&
+      now - this.lastAcceptedUserTranscriptAtMs <= DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+    if (duplicateRecentlyAccepted) {
+      return { accepted: false, reason: 'duplicate_user_transcript', normalized };
+    }
+
+    return { accepted: true, reason: 'accepted', normalized };
+  }
+
+  shouldSendCancelForBargeIn() {
+    if (!this.activeResponseId) {
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_cancel_skipped_no_active',
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null
+          },
+          'Skipped response.cancel because no active response exists'
+        );
+      }
+      return false;
+    }
+
+    if (this.cancelInFlight) {
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_cancel_skipped_in_flight',
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null,
+            response_id: this.activeResponseId
+          },
+          'Skipped response.cancel because a cancel is already in flight'
+        );
+      }
+      return false;
+    }
+
+    const now = Date.now();
+    if (this.lastCancelAtMs && now - this.lastCancelAtMs < BARGE_IN_CANCEL_COOLDOWN_MS) {
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_cancel_skipped_throttled',
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null,
+            response_id: this.activeResponseId,
+            cooldown_ms: BARGE_IN_CANCEL_COOLDOWN_MS
+          },
+          'Skipped response.cancel due to cooldown window'
+        );
+      }
+      return false;
+    }
+
+    return true;
   }
 
   async connect() {
@@ -157,6 +391,9 @@ export class RealtimeBridge {
 
       if (message.type === 'response.audio.delta' && message.delta) {
         this.aiSpeaking = true;
+        if (!this.activeResponseId) {
+          this.markResponseActive(message, 'audio_delta');
+        }
         if (this.debugEnabled && this.shouldSample('openai_response_audio_delta')) {
           this.logger?.debug?.(
             {
@@ -177,8 +414,18 @@ export class RealtimeBridge {
         return;
       }
 
+      if (message.type === 'response.created') {
+        this.markResponseActive(message, 'response_created');
+        return;
+      }
+
+      if (message.type === 'response.cancelled' || message.type === 'response.failed') {
+        this.clearActiveResponse(message.type);
+        return;
+      }
+
       if (message.type === 'response.done') {
-        this.aiSpeaking = false;
+        this.clearActiveResponse('response_done');
         if (this.debugEnabled) {
           this.logger?.debug?.(
             {
@@ -193,9 +440,46 @@ export class RealtimeBridge {
         return;
       }
 
+      if (
+        (message.type === 'response.audio_transcript.done' || message.type === 'response.output_audio_transcript.done') &&
+        typeof message.transcript === 'string' &&
+        message.transcript.trim()
+      ) {
+        this.rememberAssistantTranscript(message.transcript);
+        return;
+      }
+
+      if (message.type === 'response.text.done' && typeof message.text === 'string' && message.text.trim()) {
+        this.rememberAssistantTranscript(message.text);
+        return;
+      }
+
       if (message.type === 'conversation.item.input_audio_transcription.completed') {
         if (message.transcript) {
-          const transcript = String(message.transcript);
+          const transcript = String(message.transcript).trim();
+          if (!transcript) {
+            return;
+          }
+          const acceptance = this.shouldAcceptUserTranscript(transcript);
+          if (!acceptance.accepted) {
+            if (this.debugEnabled) {
+              this.logger?.debug?.(
+                {
+                  component: 'realtime_bridge',
+                  stage: 'openai_input_transcription_rejected',
+                  call_id: this.callState.callId,
+                  stream_id: this.callState.streamId || null,
+                  reason: acceptance.reason,
+                  transcript_chars: transcript.length
+                },
+                'Rejected likely-echo or duplicate user transcript'
+              );
+            }
+            return;
+          }
+
+          this.lastAcceptedUserTranscriptNormalized = acceptance.normalized;
+          this.lastAcceptedUserTranscriptAtMs = Date.now();
           if (typeof this.onTranscript === 'function') {
             this.onTranscript(transcript);
           } else {
@@ -218,6 +502,10 @@ export class RealtimeBridge {
       }
 
       if (message.type === 'error') {
+        const errorMessage = String(message.error?.message || '').toLowerCase();
+        if (errorMessage.includes('no active response found')) {
+          this.clearActiveResponse('cancel_failed_no_active');
+        }
         this.logger.error(
           {
             component: 'realtime_bridge',
@@ -246,6 +534,7 @@ export class RealtimeBridge {
 
     this.openaiSocket.on('close', (code, reasonBuffer) => {
       this.open = false;
+      this.clearActiveResponse('socket_closed');
       this.logger.info(
         {
           component: 'realtime_bridge',
@@ -277,16 +566,19 @@ export class RealtimeBridge {
       return;
     }
 
-    if (this.aiSpeaking) {
+    if (this.aiSpeaking && this.shouldSendCancelForBargeIn()) {
       try {
         this.openaiSocket.send(JSON.stringify({ type: 'response.cancel' }));
+        this.cancelInFlight = true;
+        this.lastCancelAtMs = Date.now();
         if (this.debugEnabled) {
           this.logger?.debug?.(
             {
               component: 'realtime_bridge',
               stage: 'openai_response_cancel_sent',
               call_id: this.callState.callId,
-              stream_id: this.callState.streamId || null
+              stream_id: this.callState.streamId || null,
+              response_id: this.activeResponseId
             },
             'Sent OpenAI response.cancel due to user barge-in'
           );
@@ -294,7 +586,6 @@ export class RealtimeBridge {
       } catch {
         // Keep call alive even if cancel fails.
       }
-      this.aiSpeaking = false;
     }
 
     try {
@@ -335,6 +626,7 @@ export class RealtimeBridge {
       this.openaiSocket.close();
     }
     this.open = false;
+    this.clearActiveResponse('socket_close_requested');
     if (this.debugEnabled) {
       this.logger?.debug?.(
         {

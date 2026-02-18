@@ -500,6 +500,21 @@ export function renderDemoPage() {
 
     const DEBUG_MAX_EVENTS = 400;
     const HIGH_FREQUENCY_EVENT_SAMPLE = 25;
+    const BARGE_IN_CANCEL_COOLDOWN_MS = 500;
+    const DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 2500;
+    const ASSISTANT_ECHO_WINDOW_MS = 2200;
+    const SHORT_TRANSCRIPT_MAX_CHARS = 8;
+    const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
+    const TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD = 0.82;
+    const GREETING_ONLY_TOKENS = new Set([
+      'hi',
+      'hello',
+      'hey',
+      'namaste',
+      'namaskar',
+      'नमस्ते',
+      'नमस्कार'
+    ]);
 
     const state = {
       scenarios: [],
@@ -519,6 +534,15 @@ export function renderDemoPage() {
       turnState: TURN_STATES.CALL_ENDED,
       pendingAssistantReason: null,
       assistantTurnSeq: 0,
+      responseSeq: 0,
+      activeResponseId: null,
+      activeResponseStartedAtMs: null,
+      cancelInFlight: false,
+      lastCancelAtMs: 0,
+      lastAssistantTranscriptNormalized: '',
+      lastAssistantTranscriptAtMs: 0,
+      lastAcceptedUserTranscriptNormalized: '',
+      lastAcceptedUserTranscriptAtMs: 0,
       realtimeDeltaEventCount: 0,
       debugEvents: [],
       debugSeq: 0,
@@ -676,7 +700,153 @@ export function renderDemoPage() {
       if (!value) {
         return false;
       }
-      return /\b(customer|caller|user)\s*[:\-]/i.test(value);
+      return /\\b(customer|caller|user)\\s*[:\\-]/i.test(value);
+    }
+
+    function normalizeTranscriptForHeuristics(value) {
+      return String(value || '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[^\\p{L}\\p{N}\\s]/gu, ' ')
+        .replace(/\\s+/g, ' ')
+        .trim();
+    }
+
+    function tokenizeTranscript(value) {
+      const normalized = normalizeTranscriptForHeuristics(value);
+      if (!normalized) {
+        return [];
+      }
+      return normalized.split(' ').filter(Boolean);
+    }
+
+    function isShortGreetingTranscript(normalizedTranscript) {
+      const normalized = normalizeTranscriptForHeuristics(normalizedTranscript);
+      if (!normalized) {
+        return false;
+      }
+      const tokens = normalized.split(' ').filter(Boolean);
+      if (!tokens.length || tokens.length > 3) {
+        return false;
+      }
+      if (normalized.length > SHORT_TRANSCRIPT_MAX_CHARS && tokens.length > SHORT_TRANSCRIPT_MAX_TOKENS) {
+        return false;
+      }
+      return tokens.every((token) => GREETING_ONLY_TOKENS.has(token));
+    }
+
+    function tokenJaccardSimilarity(aText, bText) {
+      const aTokens = new Set(tokenizeTranscript(aText));
+      const bTokens = new Set(tokenizeTranscript(bText));
+      if (!aTokens.size || !bTokens.size) {
+        return 0;
+      }
+      let overlap = 0;
+      for (const token of aTokens) {
+        if (bTokens.has(token)) {
+          overlap += 1;
+        }
+      }
+      const union = aTokens.size + bTokens.size - overlap;
+      if (!union) {
+        return 0;
+      }
+      return overlap / union;
+    }
+
+    function extractResponseId(event) {
+      if (!event || typeof event !== 'object') {
+        return null;
+      }
+      if (typeof event.response_id === 'string' && event.response_id.trim()) {
+        return event.response_id.trim();
+      }
+      if (event.response && typeof event.response.id === 'string' && event.response.id.trim()) {
+        return event.response.id.trim();
+      }
+      if (event.item && typeof event.item.response_id === 'string' && event.item.response_id.trim()) {
+        return event.item.response_id.trim();
+      }
+      return null;
+    }
+
+    function markResponseActive(event, reason) {
+      const eventResponseId = extractResponseId(event);
+      if (eventResponseId) {
+        state.activeResponseId = eventResponseId;
+      } else if (!state.activeResponseId) {
+        state.responseSeq += 1;
+        state.activeResponseId = 'local_response_' + state.responseSeq;
+      }
+      state.activeResponseStartedAtMs = Date.now();
+      state.cancelInFlight = false;
+      if (reason) {
+        pushDebugEvent(
+          'response.active',
+          { response_id: state.activeResponseId, reason },
+          { category: 'turns' }
+        );
+      }
+    }
+
+    function clearActiveResponse(reason) {
+      if (!state.activeResponseId && !state.cancelInFlight) {
+        return;
+      }
+      const responseId = state.activeResponseId;
+      state.activeResponseId = null;
+      state.activeResponseStartedAtMs = null;
+      state.cancelInFlight = false;
+      if (reason) {
+        pushDebugEvent(
+          'response.inactive',
+          { response_id: responseId, reason },
+          { category: 'turns' }
+        );
+      }
+    }
+
+    function rememberAssistantTranscript(text) {
+      const normalized = normalizeTranscriptForHeuristics(text);
+      if (!normalized) {
+        return;
+      }
+      state.lastAssistantTranscriptNormalized = normalized;
+      state.lastAssistantTranscriptAtMs = Date.now();
+    }
+
+    function shouldAcceptUserTranscript(transcript) {
+      const normalized = normalizeTranscriptForHeuristics(transcript);
+      if (!normalized) {
+        return { accepted: false, reason: 'empty_transcript', normalized };
+      }
+
+      const now = Date.now();
+      const isAssistantActive = state.turnState === TURN_STATES.ASSISTANT_RESPONDING || Boolean(state.activeResponseId);
+      if (isAssistantActive) {
+        if (isShortGreetingTranscript(normalized)) {
+          return { accepted: false, reason: 'short_greeting_during_assistant', normalized };
+        }
+        const assistantWindowOpen =
+          state.lastAssistantTranscriptAtMs > 0 &&
+          now - state.lastAssistantTranscriptAtMs <= ASSISTANT_ECHO_WINDOW_MS;
+        if (assistantWindowOpen) {
+          const similarity = tokenJaccardSimilarity(normalized, state.lastAssistantTranscriptNormalized);
+          if (similarity >= TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD) {
+            return { accepted: false, reason: 'likely_assistant_echo', normalized };
+          }
+        }
+      }
+
+      const duplicateRecentlyAccepted =
+        state.lastAcceptedUserTranscriptNormalized &&
+        state.lastAcceptedUserTranscriptNormalized === normalized &&
+        now - state.lastAcceptedUserTranscriptAtMs <= DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      if (duplicateRecentlyAccepted) {
+        return { accepted: false, reason: 'duplicate_user_transcript', normalized };
+      }
+
+      return { accepted: true, reason: 'accepted', normalized };
     }
 
     function requestAssistantResponse(reason) {
@@ -719,6 +889,7 @@ export function renderDemoPage() {
           { category: 'turns', level: 'error' }
         );
         state.pendingAssistantReason = null;
+        clearActiveResponse('response_create_failed');
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'response_create_failed');
         return false;
       }
@@ -1047,6 +1218,15 @@ export function renderDemoPage() {
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
       state.assistantTurnSeq = 0;
+      state.responseSeq = 0;
+      state.activeResponseId = null;
+      state.activeResponseStartedAtMs = null;
+      state.cancelInFlight = false;
+      state.lastCancelAtMs = 0;
+      state.lastAssistantTranscriptNormalized = '';
+      state.lastAssistantTranscriptAtMs = 0;
+      state.lastAcceptedUserTranscriptNormalized = '';
+      state.lastAcceptedUserTranscriptAtMs = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'reset_for_new_call');
       renderStructuredExtraction(null);
       renderTranscript();
@@ -1093,9 +1273,53 @@ export function renderDemoPage() {
         return false;
       }
 
+      if (!state.activeResponseId) {
+        pushDebugEvent(
+          'response.cancel.skipped_no_active',
+          {
+            source,
+            turn_state: state.turnState
+          },
+          { category: 'turns' }
+        );
+        return false;
+      }
+
+      if (state.cancelInFlight) {
+        pushDebugEvent(
+          'response.cancel.skipped_in_flight',
+          {
+            source,
+            response_id: state.activeResponseId
+          },
+          { category: 'turns' }
+        );
+        return false;
+      }
+
+      const now = Date.now();
+      if (state.lastCancelAtMs && now - state.lastCancelAtMs < BARGE_IN_CANCEL_COOLDOWN_MS) {
+        pushDebugEvent(
+          'response.cancel.skipped_throttled',
+          {
+            source,
+            response_id: state.activeResponseId,
+            cooldown_ms: BARGE_IN_CANCEL_COOLDOWN_MS
+          },
+          { category: 'turns' }
+        );
+        return false;
+      }
+
       try {
         state.dc.send(JSON.stringify({ type: 'response.cancel' }));
-        pushDebugEvent('response.cancel.sent', { source }, { category: 'turns' });
+        state.cancelInFlight = true;
+        state.lastCancelAtMs = now;
+        pushDebugEvent(
+          'response.cancel.sent',
+          { source, response_id: state.activeResponseId },
+          { category: 'turns' }
+        );
         return true;
       } catch (error) {
         pushDebugEvent(
@@ -1165,6 +1389,14 @@ export function renderDemoPage() {
 
       if (event.type === 'error') {
         const errorMessage = String(event.error?.message || '');
+        if (errorMessage.toLowerCase().includes('no active response found')) {
+          clearActiveResponse('cancel_failed_no_active');
+          pushDebugEvent(
+            'response.cancel.reconciled',
+            { error_message: errorMessage.slice(0, 200) },
+            { category: 'turns', level: 'warn' }
+          );
+        }
         if (errorMessage.toLowerCase().includes('session')) {
           pushDebugEvent(
             'realtime.config_error',
@@ -1176,11 +1408,15 @@ export function renderDemoPage() {
       }
 
       if (event.type === 'response.created') {
+        markResponseActive(event, 'response_created');
         setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'response_created');
         return;
       }
 
       if (event.type === 'response.audio.delta' || event.type === 'response.output_audio.delta') {
+        if (!state.activeResponseId) {
+          markResponseActive(event, 'audio_delta');
+        }
         if (state.turnState !== TURN_STATES.ASSISTANT_RESPONDING) {
           setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'audio_delta');
         }
@@ -1193,6 +1429,7 @@ export function renderDemoPage() {
 
       if (event.type === 'response.cancelled' || event.type === 'response.failed') {
         state.pendingAssistantReason = null;
+        clearActiveResponse(event.type);
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, event.type);
         return;
       }
@@ -1203,10 +1440,25 @@ export function renderDemoPage() {
           return;
         }
 
-        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING) {
+        const acceptance = shouldAcceptUserTranscript(transcript);
+        if (!acceptance.accepted) {
+          pushDebugEvent(
+            'user.turn_rejected',
+            {
+              reason: acceptance.reason,
+              transcript_preview: transcript.slice(0, 120)
+            },
+            { category: 'turns', level: 'warn' }
+          );
+          return;
+        }
+
+        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId) {
           sendResponseCancel('barge_in_user_transcript');
         }
 
+        state.lastAcceptedUserTranscriptNormalized = acceptance.normalized;
+        state.lastAcceptedUserTranscriptAtMs = Date.now();
         addTurn('user', transcript);
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'user_transcript_completed');
         pushDebugEvent(
@@ -1218,6 +1470,7 @@ export function renderDemoPage() {
       }
 
       if ((event.type === 'response.audio_transcript.done' || event.type === 'response.output_audio_transcript.done') && event.transcript) {
+        rememberAssistantTranscript(event.transcript);
         if (hasAssistantRoleplayMarker(event.transcript)) {
           pushDebugEvent(
             'assistant.roleplay_marker_detected',
@@ -1230,6 +1483,7 @@ export function renderDemoPage() {
       }
 
       if (event.type === 'response.text.done' && event.text) {
+        rememberAssistantTranscript(event.text);
         if (hasAssistantRoleplayMarker(event.text)) {
           pushDebugEvent(
             'assistant.roleplay_marker_detected',
@@ -1244,6 +1498,7 @@ export function renderDemoPage() {
       if (event.type === 'response.output_item.done' && event.item) {
         const lines = collectAssistantTextFromContent(event.item.content);
         for (const line of lines) {
+          rememberAssistantTranscript(line);
           if (hasAssistantRoleplayMarker(line)) {
             pushDebugEvent(
               'assistant.roleplay_marker_detected',
@@ -1258,11 +1513,13 @@ export function renderDemoPage() {
 
       if (event.type === 'response.done') {
         state.pendingAssistantReason = null;
+        clearActiveResponse('response_done');
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'response_done');
         if (event.response && Array.isArray(event.response.output)) {
           for (const outputItem of event.response.output) {
             const lines = collectAssistantTextFromContent(outputItem.content);
             for (const line of lines) {
+              rememberAssistantTranscript(line);
               if (hasAssistantRoleplayMarker(line)) {
                 pushDebugEvent(
                   'assistant.roleplay_marker_detected',
@@ -1442,6 +1699,15 @@ export function renderDemoPage() {
       state.micStream = null;
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
+      state.responseSeq = 0;
+      state.activeResponseId = null;
+      state.activeResponseStartedAtMs = null;
+      state.cancelInFlight = false;
+      state.lastCancelAtMs = 0;
+      state.lastAssistantTranscriptNormalized = '';
+      state.lastAssistantTranscriptAtMs = 0;
+      state.lastAcceptedUserTranscriptNormalized = '';
+      state.lastAcceptedUserTranscriptAtMs = 0;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'cleanup');
       remoteAudioEl.onplaying = null;

@@ -55,7 +55,7 @@ test('renderDemoPage uses one-shot greeting with simplified auto-vad turn handli
   assert.doesNotMatch(html, /assistant\.runaway_blocked/);
   assert.doesNotMatch(html, /assistant\.unexpected_response_created/);
   assert.doesNotMatch(html, /assistant\.roleplay_blocked/);
-  assert.doesNotMatch(html, /user\.turn_rejected/);
+  assert.match(html, /user\.turn_rejected/);
   assert.doesNotMatch(html, /assistantAudioGateReasons/);
   assert.doesNotMatch(html, /PLAYBACK_GATE_RELEASE_MS/);
   assert.doesNotMatch(html, /idle_force_release/);
