@@ -682,6 +682,7 @@ async def entrypoint(ctx: JobContext) -> None:
     stt_backend = None
     openai_stt_model = _env("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
     openai_stt_lang = _env("OPENAI_STT_LANGUAGE", "en")
+    openai_llm_model = _env("OPENAI_LLM_MODEL", "gpt-4o-mini")
     openai_stt_ctor = getattr(openai, "STT", None)
     if callable(openai_stt_ctor):
         try:
@@ -698,11 +699,26 @@ async def entrypoint(ctx: JobContext) -> None:
         stt_backend = lk_stt.StreamAdapter(stt=raw_stt_backend, vad=vad_backend)
     stt_streaming_supported = _stt_supports_streaming(stt_backend)
     turn_detection_mode = "stt" if stt_backend is not None and stt_streaming_supported else "vad"
+    if "realtime" in openai_llm_model.lower():
+        await _publish_event(
+            ctx,
+            {
+                "type": "warning",
+                "warning": {
+                    "message": (
+                        "OPENAI_LLM_MODEL appears to be a realtime model; use a chat model "
+                        "such as gpt-4o-mini for LiveKit worker reasoning"
+                    ),
+                    "reason_code": "config_suspect_openai_llm_model",
+                    "openai_llm_model": openai_llm_model,
+                },
+            },
+        )
 
     session = AgentSession(
         turn_detection=turn_detection_mode,
         stt=stt_backend,
-        llm=openai.LLM(model=_env("OPENAI_REALTIME_MODEL", "gpt-realtime-mini")),
+        llm=openai.LLM(model=openai_llm_model),
         tts=tts,
         vad=vad_backend,
         allow_interruptions=True,
@@ -722,6 +738,8 @@ async def entrypoint(ctx: JobContext) -> None:
                 "call_id": metadata.call_id,
                 "worker_turn_control": "worker",
                 "stt_configured": stt_backend is not None,
+                "openai_llm_model": openai_llm_model,
+                "openai_stt_model": openai_stt_model,
                 "stt_raw_streaming_supported": raw_stt_streaming_supported,
                 "stt_streaming_supported": stt_streaming_supported,
                 "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,

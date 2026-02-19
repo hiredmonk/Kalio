@@ -33,6 +33,7 @@ const cfg = {
 
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiRealtimeModel: process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-mini',
+  openaiLlmModel: process.env.OPENAI_LLM_MODEL || 'gpt-4o-mini',
   openaiVoice: process.env.OPENAI_VOICE || 'alloy',
   demoModelDefaultId: process.env.DEMO_MODEL_DEFAULT_ID || 'openai_realtime_mini',
   enableLivekitModel: toBool(process.env.ENABLE_LIVEKIT_MODEL, true),

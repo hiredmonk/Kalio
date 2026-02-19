@@ -51,7 +51,8 @@ Open demo console:
 ## Environment
 Copy `.env.local` and replace placeholders:
 - `OPENAI_API_KEY`
-- `OPENAI_REALTIME_MODEL` (optional, default `gpt-realtime-mini`)
+- `OPENAI_REALTIME_MODEL` (optional, default `gpt-realtime-mini`; browser OpenAI Realtime/WebRTC model)
+- `OPENAI_LLM_MODEL` (optional, default `gpt-4o-mini`; LiveKit worker reasoning model, must be a chat model)
 - `DEMO_MODEL_DEFAULT_ID` (optional, default `openai_realtime_mini`)
 - `ENABLE_LIVEKIT_MODEL` (optional, default `true`)
 - `LIVEKIT_URL`
@@ -88,6 +89,7 @@ All runtime dependencies are loaded from `.env.local` via `dotenv`.
 Important LiveKit guardrail:
 - `livekit_sarvam_bulbul_v3` is marked unavailable if `SARVAM_TTS_MODEL`/`SARVAM_SPEAKER` are incompatible.
 - Worker emits `reason_code: "config_invalid_sarvam_voice"` when a Sarvam voice config mismatch is detected.
+- Worker emits `reason_code: "config_suspect_openai_llm_model"` when `OPENAI_LLM_MODEL` appears to be a realtime model.
 
 ## Sarvam + LiveKit smoke test
 This repo includes a small script to validate:

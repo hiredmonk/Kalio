@@ -63,3 +63,36 @@ It means:
 - Keep runtime secrets only on VM in `app/.env.local`.
 - Keep only templates/examples in git (`.env.local.example`).
 - Continue using env-safe rsync for all future releases.
+
+---
+
+## Hotfix Addendum - LiveKit OpenAI Model Routing
+
+Date: 2026-02-19
+Environment: `https://kallio.clawflip.shop/demo`
+
+### Observed Issue
+- LiveKit calls connected and reached `assistant_responding`, but no usable assistant speech was produced.
+- Worker logs showed repeated OpenAI 404 errors:
+  - `This is not a chat model and thus not supported in the v1/chat/completions endpoint`
+
+### Root Cause
+- Worker LLM reasoning path used `OPENAI_REALTIME_MODEL` (default `gpt-realtime-mini`) in `openai.LLM(...)`.
+- LiveKit OpenAI LLM plugin uses chat-completions style inference for reasoning; realtime-only models are not valid there.
+
+### Fix Implemented
+- Split model configuration by runtime purpose:
+  - `OPENAI_REALTIME_MODEL` stays for browser OpenAI Realtime/WebRTC path.
+  - `OPENAI_LLM_MODEL` (new, default `gpt-4o-mini`) is now used for LiveKit worker reasoning.
+- Worker now emits warning `config_suspect_openai_llm_model` when `OPENAI_LLM_MODEL` appears to be a realtime model.
+- Health/startup diagnostics include both configured model ids for easier drift detection.
+- Added regression tests to enforce independent defaults/overrides for realtime vs worker LLM models.
+
+### Deployment Follow-up Applied
+- Updated VM worker code at:
+  - `/home/ubuntu/Kallio/app/agent/livekit_worker.py`
+- Ensured VM runtime env includes:
+  - `OPENAI_REALTIME_MODEL=gpt-realtime-mini`
+  - `OPENAI_LLM_MODEL=gpt-4o-mini`
+- Restarted service:
+  - `kallio-livekit-worker` active after restart at `2026-02-19 09:00:17 UTC`

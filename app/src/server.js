@@ -746,6 +746,8 @@ fastify.get('/health', async () => {
     service: 'kallio-mvp',
     timestamp: nowIso(),
     openaiConfigured: config.openaiConfigured,
+    openaiRealtimeModel: config.openaiRealtimeModel,
+    openaiLlmModel: config.openaiLlmModel,
     livekitConfigured: config.livekitConfigured,
     supabaseConfigured: config.supabaseConfigured,
     activeCalls: activeSockets.size,
@@ -1397,6 +1399,8 @@ try {
     {
       port: config.port,
       openaiConfigured: config.openaiConfigured,
+      openaiRealtimeModel: config.openaiRealtimeModel,
+      openaiLlmModel: config.openaiLlmModel,
       livekitConfigured: config.livekitConfigured,
       sarvamTtsModel: config.sarvamTtsModel,
       sarvamSpeaker: config.sarvamSpeaker,
