@@ -79,6 +79,7 @@ function createBridgeHarness() {
 test('RealtimeBridge sends one cancel per active response and skips when inactive', () => {
   const { bridge, socket } = createBridgeHarness();
 
+  bridge.pendingAssistantReason = 'manual_test';
   socket.emit('message', JSON.stringify({ type: 'response.created', response: { id: 'resp_1' } }));
   bridge.aiSpeaking = true;
 
@@ -104,8 +105,9 @@ test('RealtimeBridge does not cancel when no active response exists', () => {
 });
 
 test('RealtimeBridge rejects short echo-like transcripts and duplicate user transcripts', () => {
-  const { bridge } = createBridgeHarness();
+  const { bridge, socket } = createBridgeHarness();
 
+  bridge.pendingAssistantReason = 'manual_test';
   bridge.openaiSocket.emit('message', JSON.stringify({ type: 'response.created', response: { id: 'resp_2' } }));
   bridge.openaiSocket.emit(
     'message',
@@ -138,11 +140,14 @@ test('RealtimeBridge rejects short echo-like transcripts and duplicate user tran
   );
 
   assert.deepEqual(bridge.callState.transcriptLines, ['Budget 80 lakh']);
+  const types = decodeTypes(socket);
+  assert.equal(types.filter((type) => type === 'response.create').length, 1);
 });
 
 test('RealtimeBridge reconciles cancel state when OpenAI reports no active response', () => {
   const { bridge } = createBridgeHarness();
 
+  bridge.pendingAssistantReason = 'manual_test';
   bridge.openaiSocket.emit('message', JSON.stringify({ type: 'response.created', response: { id: 'resp_3' } }));
   bridge.aiSpeaking = true;
   bridge.forwardCallerAudio('QUJD');
@@ -159,4 +164,41 @@ test('RealtimeBridge reconciles cancel state when OpenAI reports no active respo
 
   assert.equal(bridge.cancelInFlight, false);
   assert.equal(bridge.activeResponseId, null);
+});
+
+test('RealtimeBridge sends manual response.create after accepted transcript', () => {
+  const { bridge, socket } = createBridgeHarness();
+
+  bridge.openaiSocket.emit(
+    'message',
+    JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: 'Mera budget 80 lakh hai'
+    })
+  );
+
+  const types = decodeTypes(socket);
+  assert.equal(types.filter((type) => type === 'response.create').length, 1);
+});
+
+test('RealtimeBridge queues manual response.create until active response finishes', () => {
+  const { bridge, socket } = createBridgeHarness();
+
+  bridge.pendingAssistantReason = 'initial_test';
+  bridge.openaiSocket.emit('message', JSON.stringify({ type: 'response.created', response: { id: 'resp_5' } }));
+
+  bridge.openaiSocket.emit(
+    'message',
+    JSON.stringify({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: 'Budget 90 lakh'
+    })
+  );
+
+  let types = decodeTypes(socket);
+  assert.equal(types.filter((type) => type === 'response.create').length, 0);
+
+  bridge.openaiSocket.emit('message', JSON.stringify({ type: 'response.done' }));
+  types = decodeTypes(socket);
+  assert.equal(types.filter((type) => type === 'response.create').length, 1);
 });

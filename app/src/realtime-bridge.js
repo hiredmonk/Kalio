@@ -124,6 +124,8 @@ export class RealtimeBridge {
     this.lastAssistantTranscriptAtMs = 0;
     this.lastAcceptedUserTranscriptNormalized = '';
     this.lastAcceptedUserTranscriptAtMs = 0;
+    this.pendingAssistantReason = null;
+    this.queuedAssistantResponseReason = null;
   }
 
   markResponseActive(event, reason) {
@@ -268,6 +270,101 @@ export class RealtimeBridge {
     return true;
   }
 
+  sendResponseCancel(source = 'unknown') {
+    if (!this.shouldSendCancelForBargeIn()) {
+      return false;
+    }
+
+    try {
+      this.openaiSocket.send(JSON.stringify({ type: 'response.cancel' }));
+      this.cancelInFlight = true;
+      this.lastCancelAtMs = Date.now();
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_cancel_sent',
+            source,
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null,
+            response_id: this.activeResponseId
+          },
+          'Sent OpenAI response.cancel'
+        );
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  queueOrSendAssistantResponse(reason, source = 'unknown') {
+    const safeReason = String(reason || 'after_user_transcript');
+    if (this.activeResponseId || this.cancelInFlight) {
+      if (!this.queuedAssistantResponseReason) {
+        this.queuedAssistantResponseReason = safeReason;
+      }
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_create_queued',
+            source,
+            reason: safeReason,
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null,
+            active_response_id: this.activeResponseId
+          },
+          'Queued OpenAI response.create until active response clears'
+        );
+      }
+      return false;
+    }
+
+    if (!this.open || !this.openaiSocket || this.openaiSocket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+
+    try {
+      this.openaiSocket.send(
+        JSON.stringify({
+          type: 'response.create',
+          response: {}
+        })
+      );
+      this.pendingAssistantReason = safeReason;
+      if (this.debugEnabled) {
+        this.logger?.debug?.(
+          {
+            component: 'realtime_bridge',
+            stage: 'openai_response_create_sent',
+            source,
+            reason: safeReason,
+            call_id: this.callState.callId,
+            stream_id: this.callState.streamId || null
+          },
+          'Sent manual OpenAI response.create'
+        );
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  maybeDispatchQueuedAssistantResponse(source = 'unknown') {
+    if (!this.queuedAssistantResponseReason) {
+      return false;
+    }
+    if (this.activeResponseId || this.cancelInFlight) {
+      return false;
+    }
+
+    const reason = this.queuedAssistantResponseReason;
+    this.queuedAssistantResponseReason = null;
+    return this.queueOrSendAssistantResponse(reason, source);
+  }
+
   async connect() {
     if (!this.config.openaiConfigured) {
       this.logger.warn(
@@ -344,7 +441,8 @@ export class RealtimeBridge {
           input_audio_format: audioFormat,
           output_audio_format: audioFormat,
           turn_detection: {
-            type: 'server_vad'
+            type: 'server_vad',
+            create_response: false
           },
           input_audio_transcription: {
             model: 'gpt-4o-mini-transcribe'
@@ -360,7 +458,8 @@ export class RealtimeBridge {
         call_id: this.callState.callId,
         stream_id: this.callState.streamId || null,
         audio_format: audioFormat,
-        voice: this.config.openaiVoice
+        voice: this.config.openaiVoice,
+        create_response: false
       },
       'OpenAI realtime session update sent'
     );
@@ -415,17 +514,36 @@ export class RealtimeBridge {
       }
 
       if (message.type === 'response.created') {
+        const hasPendingReason = Boolean(this.pendingAssistantReason);
         this.markResponseActive(message, 'response_created');
+        if (!hasPendingReason) {
+          this.logger.warn(
+            {
+              component: 'realtime_bridge',
+              stage: 'openai_unexpected_response_created',
+              call_id: this.callState.callId,
+              stream_id: this.callState.streamId || null,
+              response_id: this.activeResponseId
+            },
+            'Unexpected OpenAI response.created without local response.create'
+          );
+          this.sendResponseCancel('unexpected_response_created');
+        }
+        this.pendingAssistantReason = null;
         return;
       }
 
       if (message.type === 'response.cancelled' || message.type === 'response.failed') {
+        this.pendingAssistantReason = null;
         this.clearActiveResponse(message.type);
+        this.maybeDispatchQueuedAssistantResponse(message.type);
         return;
       }
 
       if (message.type === 'response.done') {
+        this.pendingAssistantReason = null;
         this.clearActiveResponse('response_done');
+        this.maybeDispatchQueuedAssistantResponse('response_done');
         if (this.debugEnabled) {
           this.logger?.debug?.(
             {
@@ -485,6 +603,7 @@ export class RealtimeBridge {
           } else {
             this.callState.transcriptLines.push(transcript);
           }
+          this.queueOrSendAssistantResponse('after_user_transcript', 'transcription_completed');
           if (this.debugEnabled) {
             this.logger?.debug?.(
               {
@@ -505,6 +624,7 @@ export class RealtimeBridge {
         const errorMessage = String(message.error?.message || '').toLowerCase();
         if (errorMessage.includes('no active response found')) {
           this.clearActiveResponse('cancel_failed_no_active');
+          this.maybeDispatchQueuedAssistantResponse('cancel_failed_no_active');
         }
         this.logger.error(
           {
@@ -534,6 +654,8 @@ export class RealtimeBridge {
 
     this.openaiSocket.on('close', (code, reasonBuffer) => {
       this.open = false;
+      this.pendingAssistantReason = null;
+      this.queuedAssistantResponseReason = null;
       this.clearActiveResponse('socket_closed');
       this.logger.info(
         {
@@ -566,26 +688,8 @@ export class RealtimeBridge {
       return;
     }
 
-    if (this.aiSpeaking && this.shouldSendCancelForBargeIn()) {
-      try {
-        this.openaiSocket.send(JSON.stringify({ type: 'response.cancel' }));
-        this.cancelInFlight = true;
-        this.lastCancelAtMs = Date.now();
-        if (this.debugEnabled) {
-          this.logger?.debug?.(
-            {
-              component: 'realtime_bridge',
-              stage: 'openai_response_cancel_sent',
-              call_id: this.callState.callId,
-              stream_id: this.callState.streamId || null,
-              response_id: this.activeResponseId
-            },
-            'Sent OpenAI response.cancel due to user barge-in'
-          );
-        }
-      } catch {
-        // Keep call alive even if cancel fails.
-      }
+    if (this.aiSpeaking) {
+      this.sendResponseCancel('barge_in_audio');
     }
 
     try {
@@ -626,6 +730,8 @@ export class RealtimeBridge {
       this.openaiSocket.close();
     }
     this.open = false;
+    this.pendingAssistantReason = null;
+    this.queuedAssistantResponseReason = null;
     this.clearActiveResponse('socket_close_requested');
     if (this.debugEnabled) {
       this.logger?.debug?.(

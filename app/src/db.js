@@ -12,7 +12,16 @@ const supabase = config.supabaseConfigured
     })
   : null;
 
-const createExtraColumns = ['source', 'agent_mode', 'scenario_id', 'call_direction', 'language_mode'];
+const createExtraColumns = [
+  'source',
+  'agent_mode',
+  'scenario_id',
+  'call_direction',
+  'language_mode',
+  'model_id',
+  'model_provider',
+  'runtime_transport'
+];
 const finalizeExtraColumns = [
   'intent',
   'property_type',
@@ -21,7 +30,10 @@ const finalizeExtraColumns = [
   'timeline',
   'next_action',
   'structured_data',
-  'transcript_turns'
+  'transcript_turns',
+  'model_id',
+  'model_provider',
+  'runtime_transport'
 ];
 
 function maskNumber(number) {
@@ -163,7 +175,10 @@ export async function createCallRecord({
   agentMode = null,
   scenarioId = null,
   callDirection = null,
-  languageMode = null
+  languageMode = null,
+  modelId = null,
+  modelProvider = null,
+  runtimeTransport = null
 }) {
   const payload = {
     exotel_call_id: exotelCallId,
@@ -176,7 +191,10 @@ export async function createCallRecord({
     agent_mode: agentMode,
     scenario_id: scenarioId,
     call_direction: callDirection,
-    language_mode: languageMode
+    language_mode: languageMode,
+    model_id: modelId,
+    model_provider: modelProvider,
+    runtime_transport: runtimeTransport
   };
 
   if (!supabase) {
@@ -211,7 +229,10 @@ export async function finalizeCallRecord({
   budgetRange = null,
   preferredLocation = null,
   timeline = null,
-  nextAction = null
+  nextAction = null,
+  modelId = null,
+  modelProvider = null,
+  runtimeTransport = null
 }) {
   const payload = {
     ended_at: endedAt,
@@ -227,7 +248,10 @@ export async function finalizeCallRecord({
     budget_range: budgetRange,
     preferred_location: preferredLocation,
     timeline,
-    next_action: nextAction
+    next_action: nextAction,
+    model_id: modelId,
+    model_provider: modelProvider,
+    runtime_transport: runtimeTransport
   };
 
   if (!supabase) {

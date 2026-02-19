@@ -73,6 +73,7 @@ class MockElement {
     this.innerHTML = '';
     this.textContent = '';
     this.disabled = false;
+    this.value = '';
     this.listeners = new Map();
     this.classList = new MockClassList();
     this.scrollTop = 0;
@@ -120,6 +121,8 @@ class MockElement {
 function createDomEnvironment() {
   const ids = [
     'transcript',
+    'model-select',
+    'model-note',
     'scenario-grid',
     'status-text',
     'live-dot',
@@ -228,6 +231,18 @@ test('renderDemoPage runtime renders 4 scenarios and Start triggers session crea
       goal: 'Answer FAQs and move lead to site visit.'
     }
   ];
+  const modelsPayload = [
+    {
+      id: 'openai_realtime_mini',
+      label: 'OpenAI GPT Realtime Mini',
+      provider: 'openai',
+      runtime_transport: 'web_webrtc',
+      connection_type: 'openai_webrtc',
+      is_default: true,
+      available: true,
+      unavailable_reason: null
+    }
+  ];
 
   const fetch = async (url, options = {}) => {
     fetchCalls.push({
@@ -239,11 +254,15 @@ test('renderDemoPage runtime renders 4 scenarios and Start triggers session crea
       return createJsonResponse(scenariosPayload, 200);
     }
 
+    if (url === '/api/models') {
+      return createJsonResponse(modelsPayload, 200);
+    }
+
     if (url === '/api/calls?source=browser&limit=20') {
       return createJsonResponse([], 200);
     }
 
-    if (url === '/api/realtime/session') {
+    if (url === '/api/voice/session') {
       return createJsonResponse('Session create failed', 500);
     }
 
@@ -277,9 +296,13 @@ test('renderDemoPage runtime renders 4 scenarios and Start triggers session crea
   await flushPromises(20);
 
   assert.ok(
-    fetchCalls.some((call) => call.url === '/api/realtime/session' && call.options?.method === 'POST'),
-    'Expected Start Voice Demo click to call /api/realtime/session with POST'
+    fetchCalls.some((call) => call.url === '/api/voice/session' && call.options?.method === 'POST'),
+    'Expected Start Voice Demo click to call /api/voice/session with POST'
   );
+  const sessionCall = fetchCalls.find((call) => call.url === '/api/voice/session');
+  assert.ok(sessionCall, 'Expected session call payload');
+  const sessionBody = JSON.parse(String(sessionCall.options?.body || '{}'));
+  assert.equal(sessionBody.model_id, 'openai_realtime_mini');
 
   const statusText = env.elements.get('status-text').textContent;
   assert.match(statusText, /Session create failed|Unable to start call/);

@@ -32,7 +32,7 @@ test('buildDemoSystemPrompt enforces human-customer role boundary', () => {
   assert.match(prompt, /Open the call with this line: "Namaste, main Asha bol raha hoon Acme Realty se\."/i);
 });
 
-test('renderDemoPage uses one-shot greeting with simplified auto-vad turn handling', () => {
+test('renderDemoPage uses one-shot greeting with manual post-user response gating', () => {
   const html = renderDemoPage();
 
   assert.match(html, /initialGreetingSent/);
@@ -51,9 +51,9 @@ test('renderDemoPage uses one-shot greeting with simplified auto-vad turn handli
   assert.match(html, /input_audio_transcription/);
   assert.match(html, /type: 'realtime'/);
   assert.match(html, /if \(event\.type === 'response\.created'\)/);
-  assert.doesNotMatch(html, /requestAssistantResponse\('after_user_transcript'\)/);
+  assert.match(html, /requestAssistantResponse\('after_user_transcript'\)/);
   assert.doesNotMatch(html, /assistant\.runaway_blocked/);
-  assert.doesNotMatch(html, /assistant\.unexpected_response_created/);
+  assert.match(html, /assistant\.unexpected_response_created/);
   assert.doesNotMatch(html, /assistant\.roleplay_blocked/);
   assert.match(html, /user\.turn_rejected/);
   assert.doesNotMatch(html, /assistantAudioGateReasons/);
