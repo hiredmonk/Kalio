@@ -34,6 +34,8 @@ const cfg = {
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiRealtimeModel: process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-mini',
   openaiLlmModel: process.env.OPENAI_LLM_MODEL || 'gpt-4o-mini',
+  openaiSttModel: process.env.OPENAI_STT_MODEL || 'gpt-4o-mini-transcribe',
+  openaiSttLanguage: process.env.OPENAI_STT_LANGUAGE || 'en',
   openaiVoice: process.env.OPENAI_VOICE || 'alloy',
   demoModelDefaultId: process.env.DEMO_MODEL_DEFAULT_ID || 'openai_realtime_mini',
   enableLivekitModel: toBool(process.env.ENABLE_LIVEKIT_MODEL, true),
@@ -47,7 +49,14 @@ const cfg = {
   livekitAgentDispatchTokenTtlSeconds: toInt(process.env.LIVEKIT_AGENT_DISPATCH_TOKEN_TTL_SECONDS, 120),
   livekitAgentReadyTimeoutMs: toInt(process.env.LIVEKIT_AGENT_READY_TIMEOUT_MS, 25_000),
   livekitBrowserLocalSttEnabled: toBool(process.env.LIVEKIT_BROWSER_LOCAL_STT_ENABLED, false),
+  livekitDisableBrowserLocalSttFallback: toBool(process.env.LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK, true),
   livekitDuplicateTranscriptCooldownMs: toInt(process.env.LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS, 6_000),
+  livekitSttProvider: String(process.env.LIVEKIT_STT_PROVIDER || 'deepgram')
+    .trim()
+    .toLowerCase() || 'deepgram',
+  deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
+  deepgramSttModel: process.env.DEEPGRAM_STT_MODEL || 'nova-3',
+  deepgramSttLanguage: process.env.DEEPGRAM_STT_LANGUAGE || 'multi',
 
   sarvamTtsModel: process.env.SARVAM_TTS_MODEL || 'bulbul:v3',
   sarvamSpeaker: process.env.SARVAM_SPEAKER || 'shubh',
@@ -86,6 +95,7 @@ cfg.supabaseConfigured = !isPlaceholder(cfg.supabaseUrl) && !isPlaceholder(cfg.s
 cfg.livekitConfigured =
   !isPlaceholder(cfg.livekitUrl) && !isPlaceholder(cfg.livekitApiKey) && !isPlaceholder(cfg.livekitApiSecret);
 cfg.sarvamConfigured = !isPlaceholder(cfg.sarvamTtsModel) && !isPlaceholder(cfg.sarvamSpeaker);
+cfg.deepgramConfigured = !isPlaceholder(cfg.deepgramApiKey);
 
 export const config = cfg;
 export { isPlaceholder };

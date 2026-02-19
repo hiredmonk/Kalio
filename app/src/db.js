@@ -3,7 +3,8 @@ import { config } from './config.js';
 
 const memoryStore = {
   agentConfig: null,
-  calls: []
+  calls: [],
+  livekitRuntimeEvents: []
 };
 
 const supabase = config.supabaseConfigured
@@ -70,6 +71,15 @@ function isMissingColumnError(error) {
   const schemaCacheMissingColumn =
     message.includes('schema cache') && message.includes('could not find') && message.includes('column');
   return sqlMissingColumn || schemaCacheMissingColumn;
+}
+
+function isMissingRelationError(error) {
+  const message = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || '').toUpperCase();
+  if (code === '42P01' || code === 'PGRST205') {
+    return true;
+  }
+  return message.includes('relation') && message.includes('does not exist');
 }
 
 function omitKeys(payload, keys) {
@@ -325,6 +335,10 @@ export async function deleteOldCalls(days) {
       const createdAt = new Date(row.created_at || row.started_at || Date.now()).getTime();
       return createdAt >= threshold;
     });
+    memoryStore.livekitRuntimeEvents = memoryStore.livekitRuntimeEvents.filter((row) => {
+      const createdAt = new Date(row.created_at || Date.now()).getTime();
+      return createdAt >= threshold;
+    });
     return;
   }
 
@@ -333,4 +347,67 @@ export async function deleteOldCalls(days) {
   if (error) {
     throw new Error(`Failed to delete old calls: ${error.message}`);
   }
+  const { error: runtimeError } = await supabase.from('livekit_runtime_events').delete().lt('created_at', cutoff);
+  if (runtimeError && !isMissingRelationError(runtimeError)) {
+    throw new Error(`Failed to delete livekit runtime events: ${runtimeError.message}`);
+  }
+}
+
+function sanitizeRuntimeEvent(callId, event, index) {
+  if (!event || typeof event !== 'object') {
+    return null;
+  }
+  const eventType = String(event.type || '').trim();
+  if (!eventType) {
+    return null;
+  }
+  const levelRaw = String(event.level || 'info').trim().toLowerCase();
+  const level = levelRaw === 'error' || levelRaw === 'warn' || levelRaw === 'info' ? levelRaw : 'info';
+  let createdAt = new Date().toISOString();
+  if (event.ts) {
+    const parsed = new Date(event.ts);
+    if (Number.isFinite(parsed.getTime())) {
+      createdAt = parsed.toISOString();
+    }
+  }
+  const callIdFromEvent = String(event.call_id || callId || '').trim() || null;
+  return {
+    call_id: callIdFromEvent,
+    room_name: typeof event?.details?.room_name === 'string' ? event.details.room_name : null,
+    event_type: eventType,
+    level,
+    payload_json: event,
+    seq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : index + 1,
+    created_at: createdAt,
+  };
+}
+
+export async function insertLivekitRuntimeEvents({ callId, events = [] }) {
+  const normalizedCallId = String(callId || '').trim() || null;
+  const rows = Array.isArray(events)
+    ? events
+        .slice(-800)
+        .map((event, index) => sanitizeRuntimeEvent(normalizedCallId, event, index))
+        .filter(Boolean)
+    : [];
+  if (!rows.length) {
+    return { inserted: 0 };
+  }
+
+  if (!supabase) {
+    memoryStore.livekitRuntimeEvents.push(...rows);
+    if (memoryStore.livekitRuntimeEvents.length > 5000) {
+      memoryStore.livekitRuntimeEvents = memoryStore.livekitRuntimeEvents.slice(-5000);
+    }
+    return { inserted: rows.length };
+  }
+
+  const { error } = await supabase.from('livekit_runtime_events').insert(rows);
+  if (!error) {
+    return { inserted: rows.length };
+  }
+  if (isMissingRelationError(error) || isMissingColumnError(error)) {
+    return { inserted: 0, skipped: 'schema_not_ready' };
+  }
+  throw new Error(`Failed to insert livekit runtime events: ${error.message}`);
 }

@@ -26,6 +26,11 @@ from livekit.agents import (
 )
 from livekit.plugins import openai, sarvam, silero
 
+try:
+    from livekit.plugins import deepgram
+except Exception:  # pragma: no cover - optional dependency in some environments
+    deepgram = None
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip() or default
@@ -65,6 +70,17 @@ def _stt_supports_streaming(stt_backend: Any) -> bool:
         if isinstance(streaming, bool):
             return streaming
     return False
+
+
+def _backend_name(instance: Any) -> str | None:
+    if instance is None:
+        return None
+    instance_type = type(instance)
+    module_name = getattr(instance_type, "__module__", "") or ""
+    class_name = getattr(instance_type, "__name__", "") or "unknown"
+    if module_name:
+        return f"{module_name}.{class_name}"
+    return class_name
 
 
 @dataclass
@@ -315,7 +331,14 @@ async def _close_session(session: AgentSession) -> None:
 
 
 class LivekitControlAdapter:
-    def __init__(self, ctx: JobContext, session: AgentSession, metadata: SessionMetadata) -> None:
+    def __init__(
+        self,
+        ctx: JobContext,
+        session: AgentSession,
+        metadata: SessionMetadata,
+        *,
+        stt_listening_timeout_ms: int,
+    ) -> None:
         self._ctx = ctx
         self._session = session
         self._metadata = metadata
@@ -326,6 +349,16 @@ class LivekitControlAdapter:
         self._last_user_transcript_normalized: str = ""
         self._last_user_transcript_at_ms: int = 0
         self._duplicate_cooldown_ms = _env_int("LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS", 6_000)
+        self._stt_listening_timeout_ms = max(2_000, int(stt_listening_timeout_ms))
+        self._stt_watchdog_task: asyncio.Task[Any] | None = None
+        self._stt_watchdog_seq = 0
+        self._stt_watchdog_window_id: str | None = None
+        self._stt_watchdog_source: str | None = None
+        self._stt_watchdog_started_at_ms: int = 0
+        self._user_state: str = "unknown"
+        self._last_worker_transcript_event_ms: int = 0
+        self._last_worker_transcript_event_type: str | None = None
+        self._last_input_activity_published_at_ms: int = 0
         self._lock = asyncio.Lock()
 
     async def handle_message(self, message: dict[str, Any], sender: str | None) -> None:
@@ -367,16 +400,7 @@ class LivekitControlAdapter:
             )
 
         def _on_user_state_changed(event: Any) -> None:
-            _spawn(
-                _publish_event(
-                    self._ctx,
-                    {
-                        "type": "user.state_changed",
-                        "old_state": getattr(event, "old_state", None),
-                        "new_state": getattr(event, "new_state", None),
-                    },
-                )
-            )
+            _spawn(self._handle_user_state_changed(event))
 
         def _on_speech_created(event: Any) -> None:
             _spawn(self._handle_speech_created(event))
@@ -406,6 +430,7 @@ class LivekitControlAdapter:
         self._session.on("error", _on_error)
 
     async def shutdown(self) -> None:
+        await self._clear_stt_listening_watchdog(reason="shutdown")
         speech_handle = self._active_speech_handle
         if speech_handle is not None:
             interrupt = getattr(speech_handle, "interrupt", None)
@@ -418,6 +443,136 @@ class LivekitControlAdapter:
                     pass
         self._active_speech_handle = None
         self._active_response_id = None
+
+    def _now_ms(self) -> int:
+        return int(asyncio.get_event_loop().time() * 1000)
+
+    async def _clear_stt_listening_watchdog(self, reason: str | None = None) -> None:
+        task = self._stt_watchdog_task
+        window_id = self._stt_watchdog_window_id
+        source = self._stt_watchdog_source
+        active_for_ms = (
+            self._now_ms() - self._stt_watchdog_started_at_ms
+            if self._stt_watchdog_started_at_ms > 0
+            else None
+        )
+        if task is not None:
+            task.cancel()
+        self._stt_watchdog_task = None
+        self._stt_watchdog_window_id = None
+        self._stt_watchdog_source = None
+        self._stt_watchdog_started_at_ms = 0
+        if reason and window_id:
+            await _publish_event(
+                self._ctx,
+                {
+                    "type": "livekit.stt.no_transcript_watchdog.cleared",
+                    "window_id": window_id,
+                    "source": source,
+                    "reason": reason,
+                    "active_for_ms": active_for_ms,
+                },
+            )
+
+    async def _run_stt_listening_watchdog(self, window_id: str, source: str) -> None:
+        try:
+            await asyncio.sleep(self._stt_listening_timeout_ms / 1000)
+        except asyncio.CancelledError:
+            return
+        if self._stt_watchdog_window_id != window_id:
+            return
+        elapsed_since_worker_transcript_ms = (
+            self._now_ms() - self._last_worker_transcript_event_ms
+            if self._last_worker_transcript_event_ms > 0
+            else None
+        )
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "warning",
+                "warning": {
+                    "message": "No worker transcript event observed within listening timeout",
+                    "reason_code": "worker_transcript_missing_during_listening",
+                    "window_id": window_id,
+                    "source": source,
+                    "timeout_ms": self._stt_listening_timeout_ms,
+                    "elapsed_since_worker_transcript_ms": elapsed_since_worker_transcript_ms,
+                    "last_worker_event_type": self._last_worker_transcript_event_type,
+                    "user_state": self._user_state,
+                },
+            },
+        )
+
+    async def _start_stt_listening_watchdog(self, source: str) -> None:
+        await self._clear_stt_listening_watchdog(reason=None)
+        self._stt_watchdog_seq += 1
+        window_id = f"stt_watchdog_{self._stt_watchdog_seq}"
+        self._stt_watchdog_window_id = window_id
+        self._stt_watchdog_source = source
+        self._stt_watchdog_started_at_ms = self._now_ms()
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "livekit.stt.no_transcript_watchdog.started",
+                "window_id": window_id,
+                "source": source,
+                "timeout_ms": self._stt_listening_timeout_ms,
+                "user_state": self._user_state,
+                "last_worker_event_type": self._last_worker_transcript_event_type,
+            },
+        )
+        self._stt_watchdog_task = asyncio.create_task(
+            self._run_stt_listening_watchdog(window_id=window_id, source=source)
+        )
+
+    async def _handle_user_state_changed(self, event: Any) -> None:
+        old_state_raw = str(getattr(event, "old_state", "") or "").strip()
+        new_state_raw = str(getattr(event, "new_state", "") or "").strip()
+        new_state = new_state_raw.lower()
+        self._user_state = new_state or "unknown"
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "user.state_changed",
+                "old_state": old_state_raw or None,
+                "new_state": new_state_raw or None,
+            },
+        )
+        if new_state in {"listening", "away"}:
+            await self._start_stt_listening_watchdog(source=f"user_state:{new_state}")
+            return
+        await self._clear_stt_listening_watchdog(reason=f"user_state:{new_state or 'unknown'}")
+
+    async def _note_worker_transcript_event(
+        self,
+        *,
+        event_type: str,
+        is_final: bool,
+        transcript_chars: int,
+    ) -> None:
+        now_ms = self._now_ms()
+        self._last_worker_transcript_event_ms = now_ms
+        self._last_worker_transcript_event_type = event_type
+        should_publish_activity = (
+            is_final
+            or self._last_input_activity_published_at_ms <= 0
+            or now_ms - self._last_input_activity_published_at_ms >= 1_000
+        )
+        if should_publish_activity:
+            self._last_input_activity_published_at_ms = now_ms
+            await _publish_event(
+                self._ctx,
+                {
+                    "type": "livekit.stt.input_activity",
+                    "source": event_type,
+                    "is_final": is_final,
+                    "transcript_chars": transcript_chars,
+                    "user_state": self._user_state,
+                    "window_id": self._stt_watchdog_window_id,
+                },
+            )
+        if self._user_state in {"listening", "away"}:
+            await self._start_stt_listening_watchdog(source=f"worker_transcript:{event_type}")
 
     async def _handle_session_update(self, message: dict[str, Any]) -> None:
         session_payload = message.get("session")
@@ -472,13 +627,21 @@ class LivekitControlAdapter:
         is_final = bool(getattr(event, "is_final", False))
         if not transcript:
             return
+        transcript_event_type = "livekit.stt.transcript.final" if is_final else "livekit.stt.transcript.partial"
+        await self._note_worker_transcript_event(
+            event_type=transcript_event_type,
+            is_final=is_final,
+            transcript_chars=len(transcript),
+        )
 
         await _publish_event(
             self._ctx,
             {
-                "type": "livekit.stt.transcript.final" if is_final else "livekit.stt.transcript.partial",
+                "type": transcript_event_type,
                 "transcript_preview": transcript[:120],
                 "transcript_chars": len(transcript),
+                "is_final": is_final,
+                "provider": "livekit_worker_stt",
                 "language": getattr(event, "language", None),
                 "speaker_id": getattr(event, "speaker_id", None),
             },
@@ -724,15 +887,61 @@ async def entrypoint(ctx: JobContext) -> None:
         return
 
     stt_backend = None
+    stt_provider_requested = _env("LIVEKIT_STT_PROVIDER", "deepgram").strip().lower() or "deepgram"
+    stt_provider_effective = "none"
+    stt_provider_issue: str | None = None
     openai_stt_model = _env("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
     openai_stt_lang = _env("OPENAI_STT_LANGUAGE", "en")
+    deepgram_stt_model = _env("DEEPGRAM_STT_MODEL", "nova-3")
+    deepgram_stt_lang = _env("DEEPGRAM_STT_LANGUAGE", "multi")
+    deepgram_api_key_present = bool(_env("DEEPGRAM_API_KEY", ""))
     openai_llm_model = _env("OPENAI_LLM_MODEL", "gpt-4o-mini")
-    openai_stt_ctor = getattr(openai, "STT", None)
-    if callable(openai_stt_ctor):
-        try:
-            stt_backend = openai_stt_ctor(model=openai_stt_model, language=openai_stt_lang)
-        except TypeError:
-            stt_backend = openai_stt_ctor(model=openai_stt_model)
+    stt_listening_timeout_ms = _env_int("LIVEKIT_STT_LISTENING_TIMEOUT_MS", 12_000)
+    if stt_provider_requested == "deepgram":
+        deepgram_stt_ctor = getattr(deepgram, "STT", None) if deepgram is not None else None
+        if deepgram is None or not callable(deepgram_stt_ctor):
+            stt_provider_issue = "deepgram_plugin_missing"
+        elif not deepgram_api_key_present:
+            stt_provider_issue = "deepgram_api_key_missing"
+        else:
+            try:
+                try:
+                    stt_backend = deepgram_stt_ctor(model=deepgram_stt_model, language=deepgram_stt_lang)
+                except TypeError:
+                    stt_backend = deepgram_stt_ctor(model=deepgram_stt_model)
+            except Exception as error:
+                stt_provider_issue = f"deepgram_init_failed:{type(error).__name__}"
+    elif stt_provider_requested == "openai":
+        openai_stt_ctor = getattr(openai, "STT", None)
+        if callable(openai_stt_ctor):
+            try:
+                stt_backend = openai_stt_ctor(model=openai_stt_model, language=openai_stt_lang)
+            except TypeError:
+                stt_backend = openai_stt_ctor(model=openai_stt_model)
+            except Exception as error:
+                stt_provider_issue = f"openai_stt_init_failed:{type(error).__name__}"
+        else:
+            stt_provider_issue = "openai_stt_ctor_missing"
+    else:
+        stt_provider_issue = "unsupported_stt_provider"
+
+    if stt_backend is not None:
+        stt_provider_effective = stt_provider_requested
+    elif stt_provider_issue:
+        await _publish_event(
+            ctx,
+            {
+                "type": "error",
+                "error": {
+                    "message": "worker STT provider unavailable",
+                    "reason_code": "stt_provider_unavailable",
+                    "stt_provider_requested": stt_provider_requested,
+                    "stt_provider_issue": stt_provider_issue,
+                },
+            },
+        )
+        return
+
     enable_vad_fallback = _env_bool("LIVEKIT_ENABLE_VAD_FALLBACK", False)
     raw_stt_backend = stt_backend
     raw_stt_streaming_supported = _stt_supports_streaming(raw_stt_backend)
@@ -767,7 +976,12 @@ async def entrypoint(ctx: JobContext) -> None:
         vad=vad_backend,
         allow_interruptions=True,
     )
-    control_adapter = LivekitControlAdapter(ctx=ctx, session=session, metadata=metadata)
+    control_adapter = LivekitControlAdapter(
+        ctx=ctx,
+        session=session,
+        metadata=metadata,
+        stt_listening_timeout_ms=stt_listening_timeout_ms,
+    )
     control_adapter.bind_session_events()
     stop_event = asyncio.Event()
 
@@ -782,13 +996,22 @@ async def entrypoint(ctx: JobContext) -> None:
                 "call_id": metadata.call_id,
                 "worker_turn_control": "worker",
                 "stt_configured": stt_backend is not None,
+                "stt_provider_requested": stt_provider_requested,
+                "stt_provider_effective": stt_provider_effective,
+                "stt_provider_issue": stt_provider_issue,
                 "openai_llm_model": openai_llm_model,
                 "openai_stt_model": openai_stt_model,
+                "openai_stt_language": openai_stt_lang,
+                "deepgram_stt_model": deepgram_stt_model,
+                "deepgram_stt_language": deepgram_stt_lang,
+                "stt_backend_raw": _backend_name(raw_stt_backend),
+                "stt_backend_effective": _backend_name(stt_backend),
                 "stt_raw_streaming_supported": raw_stt_streaming_supported,
                 "stt_streaming_supported": stt_streaming_supported,
                 "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
                 "turn_detection": turn_detection_mode,
                 "vad_enabled": vad_backend is not None,
+                "stt_no_transcript_timeout_ms": stt_listening_timeout_ms,
             },
         },
     )
@@ -813,17 +1036,26 @@ async def entrypoint(ctx: JobContext) -> None:
                 },
             },
         )
-    else:
-        await _publish_event(
-            ctx,
-            {
-                "type": "livekit.stt.pipeline.ready",
-                "turn_detection": turn_detection_mode,
-                "stt_streaming_supported": stt_streaming_supported,
-                "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
-                "vad_enabled": vad_backend is not None,
-            },
-        )
+    await _publish_event(
+        ctx,
+        {
+            "type": "livekit.stt.pipeline.ready",
+            "stt_provider_requested": stt_provider_requested,
+            "stt_provider_effective": stt_provider_effective,
+            "stt_provider_issue": stt_provider_issue,
+            "turn_detection": turn_detection_mode,
+            "stt_streaming_supported": stt_streaming_supported,
+            "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
+            "stt_backend_raw": _backend_name(raw_stt_backend),
+            "stt_backend_effective": _backend_name(stt_backend),
+            "openai_stt_model": openai_stt_model,
+            "openai_stt_language": openai_stt_lang,
+            "deepgram_stt_model": deepgram_stt_model,
+            "deepgram_stt_language": deepgram_stt_lang,
+            "vad_enabled": vad_backend is not None,
+            "stt_no_transcript_timeout_ms": stt_listening_timeout_ms,
+        },
+    )
 
     async def _handle_incoming_control(*args: Any, **kwargs: Any) -> None:
         text, topic, sender = _extract_control_message(*args, **kwargs)

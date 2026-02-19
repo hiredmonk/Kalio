@@ -64,11 +64,16 @@ Copy `.env.local` and replace placeholders:
 - `LIVEKIT_AGENT_NAME` (optional, default `kallio_livekit_agent`; must match worker `agent_name` for dispatch)
 - `LIVEKIT_AGENT_READY_TIMEOUT_MS` (optional, default `25000`; browser wait window for agent readiness)
 - `LIVEKIT_BROWSER_LOCAL_STT_ENABLED` (optional, default `false`; keep browser STT disabled unless explicitly testing fallback mode)
+- `LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK` (optional, default `true`; blocks browser local-STT auto-fallback so worker STT failures are visible)
 - `LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS` (optional, default `6000`; duplicate suppression window for LiveKit transcript handling)
-- LiveKit browser runtime includes an internal worker transcript watchdog (`12000ms`). When worker transcript finalization is missing while awaiting user speech, browser auto-enables local STT fallback for continuity and logs `livekit.local_stt_fallback_enabled`.
+- LiveKit browser runtime includes an internal worker transcript watchdog (`12000ms`, first listen window `20000ms`) and uplink diagnostics sampler (`1500ms`).
+- `LIVEKIT_STT_PROVIDER` (optional, default `deepgram`; supported: `deepgram`, `openai`)
+- `DEEPGRAM_API_KEY` (required when `LIVEKIT_STT_PROVIDER=deepgram`)
+- `DEEPGRAM_STT_MODEL` (optional, default `nova-3`)
+- `DEEPGRAM_STT_LANGUAGE` (optional, default `multi`)
 - `LIVEKIT_WORKER_PORT` (optional, default `8091`; avoids conflict with other services using `8081`)
-- `OPENAI_STT_MODEL` (optional, default `gpt-4o-mini-transcribe`; worker-side STT model for LiveKit runtime)
-- `OPENAI_STT_LANGUAGE` (optional, default `en`; worker-side STT language hint)
+- `OPENAI_STT_MODEL` (optional, default `gpt-4o-mini-transcribe`; used when `LIVEKIT_STT_PROVIDER=openai`)
+- `OPENAI_STT_LANGUAGE` (optional, default `en`; used when `LIVEKIT_STT_PROVIDER=openai`)
 - `LIVEKIT_ENABLE_VAD_FALLBACK` (optional, default `false`; enable only if explicitly required for debugging)
 - `SARVAM_TTS_MODEL` (must be `bulbul:v3` for LiveKit runtime)
 - `SARVAM_SPEAKER` (must be compatible with `SARVAM_TTS_MODEL`; for `bulbul:v3` use `shubh`, `ritu`, `priya`, etc.)
@@ -104,7 +109,7 @@ Detailed integration findings and architecture notes are documented in
 Install Python dependencies:
 ```bash
 cd app
-python3 -m pip install websockets "livekit-agents[sarvam]"
+python3 -m pip install websockets "livekit-agents[sarvam,deepgram]"
 ```
 
 Run all checks:
@@ -128,7 +133,7 @@ python3 scripts/sarvam_livekit_smoke.py --check all --output json
 Run LiveKit worker (for `livekit_sarvam_bulbul_v3` dropdown option):
 ```bash
 cd app
-python3 -m pip install "livekit-agents[sarvam,openai,silero]"
+python3 -m pip install "livekit-agents[sarvam,deepgram,openai,silero]"
 python3 agent/livekit_worker.py dev
 ```
 
@@ -147,7 +152,7 @@ rsync -az --exclude='.env.local' --exclude='.env.*' app/ ubuntu@141.148.218.107:
 cd /home/ubuntu/Kallio/app
 npm ci
 sudo cp systemd/kallio.service /etc/systemd/system/kallio.service
-python3 -m pip install "livekit-agents[sarvam,openai,silero]"
+python3 -m pip install "livekit-agents[sarvam,deepgram,openai,silero]"
 sudo cp systemd/kallio-livekit-worker.service /etc/systemd/system/kallio-livekit-worker.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now kallio

@@ -48,8 +48,18 @@ test('demo livekit flow gates greeting on readiness and stops with typed unavail
   assert.match(html, /failure_reason: 'worker_not_joined'/);
   assert.match(html, /stopDemoCall\(\s*'livekit_agent_unavailable_timeout'/);
   assert.match(html, /LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS = 12000/);
+  assert.match(html, /LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_INITIAL_MS = 20000/);
+  assert.match(html, /LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT = true/);
   assert.match(html, /livekit\.worker_transcript_watchdog\.timeout/);
+  assert.match(html, /worker_transcript_watchdog_initial_ms/);
+  assert.match(html, /awaiting_elapsed_ms/);
   assert.match(html, /livekit\.local_stt_fallback_enabled/);
+  assert.match(html, /livekit\.local_stt_fallback_blocked/);
+  assert.match(html, /disable_browser_local_stt_fallback/);
+  assert.match(html, /stt_provider/);
   assert.match(html, /startLocalSpeechRecognitionForLivekit\('worker_fallback:/);
+  assert.match(html, /livekit\.mic_track\.published/);
+  assert.match(html, /livekit\.uplink\.stats\.sample/);
+  assert.match(html, /runtime_events: Array\.isArray\(pending\.runtimeEvents\) \? pending\.runtimeEvents : \[\]/);
   assert.match(html, /livekit\.stt\.transcript\.final/);
 });

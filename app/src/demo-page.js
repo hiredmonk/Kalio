@@ -1,4 +1,8 @@
-export function renderDemoPage() {
+export function renderDemoPage(options = {}) {
+  const livekitDisableBrowserLocalSttFallback =
+    options && Object.prototype.hasOwnProperty.call(options, 'livekitDisableBrowserLocalSttFallback')
+      ? Boolean(options.livekitDisableBrowserLocalSttFallback)
+      : true;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -531,6 +535,9 @@ export function renderDemoPage() {
     const DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 2500;
     const LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 6000;
     const LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS = 12000;
+    const LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_INITIAL_MS = 20000;
+    const LIVEKIT_UPLINK_STATS_SAMPLE_MS = 1500;
+    const LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT = ${livekitDisableBrowserLocalSttFallback ? 'true' : 'false'};
     const ASSISTANT_ECHO_WINDOW_MS = 2200;
     const SHORT_TRANSCRIPT_MAX_CHARS = 8;
     const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
@@ -545,6 +552,20 @@ export function renderDemoPage() {
       'नमस्ते',
       'नमस्कार'
     ]);
+    const LIVEKIT_RUNTIME_EVENT_EXACT = new Set([
+      'livekit.stt.pipeline.ready',
+      'livekit.stt.input_activity',
+      'livekit.stt.no_transcript_watchdog.started',
+      'livekit.stt.no_transcript_watchdog.cleared',
+      'livekit.worker_transcript_watchdog.started',
+      'livekit.worker_transcript_watchdog.timeout',
+      'livekit.worker_transcript_watchdog.cleared',
+      'livekit.uplink.stats.sample',
+      'livekit.local_stt_fallback_enabled',
+      'livekit.local_stt_fallback_blocked',
+      'session.update.acknowledged'
+    ]);
+    const LIVEKIT_RUNTIME_EVENT_PREFIXES = ['livekit.stt.transcript.'];
 
     const state = {
       models: [],
@@ -569,9 +590,20 @@ export function renderDemoPage() {
       speechRecognizer: null,
       livekitWorkerOwnsTurns: false,
       livekitBrowserLocalSttEnabled: false,
+      livekitDisableBrowserLocalSttFallback: LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT,
+      livekitSttProvider: null,
       livekitDuplicateTranscriptCooldownMs: LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS,
       livekitWorkerTranscriptWatchdogTimer: null,
+      livekitWorkerTranscriptWatchdogSeq: 0,
+      livekitWorkerTranscriptWatchdogWindowId: null,
+      livekitWorkerTranscriptWatchdogSource: null,
+      livekitWorkerTranscriptWatchdogStartedAtMs: 0,
       livekitWorkerTranscriptLastAtMs: 0,
+      livekitWorkerTranscriptLastEventType: null,
+      livekitAwaitingUserSpeechSinceMs: 0,
+      livekitUplinkStatsSamplerTimer: null,
+      livekitUplinkStatsSamplerInFlight: false,
+      livekitMicTrackCleanup: null,
       livekitLocalSttFallbackActive: false,
       livekitLocalSttFallbackReason: null,
       lastTurnKey: null,
@@ -729,6 +761,25 @@ export function renderDemoPage() {
       renderDebugEvents();
     }
 
+    function isPersistableLivekitRuntimeEvent(entry) {
+      if (!entry || !entry.type) {
+        return false;
+      }
+      if (LIVEKIT_RUNTIME_EVENT_EXACT.has(entry.type)) {
+        return true;
+      }
+      return LIVEKIT_RUNTIME_EVENT_PREFIXES.some((prefix) => String(entry.type).startsWith(prefix));
+    }
+
+    function collectLivekitRuntimeEventsForCall(callId) {
+      if (!callId) {
+        return [];
+      }
+      return state.debugEvents
+        .filter((entry) => entry && entry.call_id === callId && isPersistableLivekitRuntimeEvent(entry))
+        .slice(-800);
+    }
+
     function clearLivekitAgentReadyTimer(resetReadyState = false) {
       if (state.livekitAgentReadyTimer) {
         clearTimeout(state.livekitAgentReadyTimer);
@@ -741,17 +792,31 @@ export function renderDemoPage() {
     }
 
     function clearLivekitWorkerTranscriptWatchdog(reason = null) {
+      const windowId = state.livekitWorkerTranscriptWatchdogWindowId;
+      const source = state.livekitWorkerTranscriptWatchdogSource;
+      const activeForMs = state.livekitWorkerTranscriptWatchdogStartedAtMs > 0
+        ? Date.now() - state.livekitWorkerTranscriptWatchdogStartedAtMs
+        : null;
       if (state.livekitWorkerTranscriptWatchdogTimer) {
         clearTimeout(state.livekitWorkerTranscriptWatchdogTimer);
         state.livekitWorkerTranscriptWatchdogTimer = null;
         if (reason) {
           pushDebugEvent(
             'livekit.worker_transcript_watchdog.cleared',
-            { reason },
+            {
+              reason,
+              window_id: windowId,
+              source: source || null,
+              active_for_ms: activeForMs
+            },
             { category: 'realtime' }
           );
         }
       }
+      clearLivekitUplinkStatsSampler(reason ? 'watchdog_cleared:' + reason : null);
+      state.livekitWorkerTranscriptWatchdogWindowId = null;
+      state.livekitWorkerTranscriptWatchdogSource = null;
+      state.livekitWorkerTranscriptWatchdogStartedAtMs = 0;
     }
 
     function shouldUseLivekitWorkerTranscriptWatchdog() {
@@ -762,8 +827,167 @@ export function renderDemoPage() {
       );
     }
 
+    function livekitWorkerTranscriptWatchdogTimeoutMs() {
+      if (state.assistantTurnSeq <= 1) {
+        return LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_INITIAL_MS;
+      }
+      return LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS;
+    }
+
+    function shouldSampleLivekitUplinkStats() {
+      return (
+        shouldUseLivekitWorkerTranscriptWatchdog() &&
+        state.turnState === TURN_STATES.AWAITING_USER_SPEECH &&
+        state.callModelProvider === 'livekit'
+      );
+    }
+
+    function resolveLivekitPublisherPeerConnection() {
+      const room = state.livekitRoom;
+      if (!room || typeof room !== 'object') {
+        return null;
+      }
+      const candidates = [
+        room.engine?.pcManager?.publisher,
+        room.engine?.pcManager?.publisher?.pc,
+        room.engine?.pcManager?.publisher?.peerConnection,
+        room.engine?._pcManager?.publisher,
+        room.engine?.publisher?.pc,
+        room.engine?.publisher?.peerConnection,
+        room.pcManager?.publisher,
+        room.pcManager?.publisher?.pc,
+        room.pcManager?.publisher?.peerConnection
+      ];
+      for (const candidate of candidates) {
+        if (candidate && typeof candidate.getStats === 'function') {
+          return candidate;
+        }
+        if (candidate?.pc && typeof candidate.pc.getStats === 'function') {
+          return candidate.pc;
+        }
+      }
+      return null;
+    }
+
+    async function sampleLivekitUplinkStats(source = 'watchdog') {
+      if (state.livekitUplinkStatsSamplerInFlight) {
+        return;
+      }
+      if (!shouldSampleLivekitUplinkStats()) {
+        return;
+      }
+      state.livekitUplinkStatsSamplerInFlight = true;
+      try {
+        const pc = resolveLivekitPublisherPeerConnection();
+        if (!pc) {
+          pushDebugEvent(
+            'livekit.uplink.stats.unavailable',
+            { source, reason: 'publisher_peer_connection_missing' },
+            { category: 'realtime', level: 'warn' }
+          );
+          return;
+        }
+        const stats = await pc.getStats();
+        let outboundAudio = null;
+        let remoteInboundAudio = null;
+        for (const report of stats.values()) {
+          if (!report || typeof report !== 'object') {
+            continue;
+          }
+          if (
+            report.type === 'outbound-rtp' &&
+            !report.isRemote &&
+            (report.kind === 'audio' || report.mediaType === 'audio')
+          ) {
+            outboundAudio = report;
+            continue;
+          }
+          if (
+            report.type === 'remote-inbound-rtp' &&
+            (report.kind === 'audio' || report.mediaType === 'audio')
+          ) {
+            remoteInboundAudio = report;
+          }
+        }
+        pushDebugEvent(
+          'livekit.uplink.stats.sample',
+          {
+            source,
+            window_id: state.livekitWorkerTranscriptWatchdogWindowId || null,
+            bytes_sent: outboundAudio?.bytesSent ?? null,
+            packets_sent: outboundAudio?.packetsSent ?? null,
+            retransmitted_packets_sent: outboundAudio?.retransmittedPacketsSent ?? null,
+            round_trip_time: remoteInboundAudio?.roundTripTime ?? null,
+            jitter: remoteInboundAudio?.jitter ?? null,
+            timestamp: outboundAudio?.timestamp ?? null
+          },
+          { category: 'realtime' }
+        );
+      } catch (error) {
+        pushDebugEvent(
+          'livekit.uplink.stats.sample_failed',
+          {
+            source,
+            message: String(error?.message || error)
+          },
+          { category: 'realtime', level: 'warn' }
+        );
+      } finally {
+        state.livekitUplinkStatsSamplerInFlight = false;
+      }
+    }
+
+    function ensureLivekitUplinkStatsSampler(source = 'watchdog') {
+      if (!shouldSampleLivekitUplinkStats()) {
+        clearLivekitUplinkStatsSampler(null);
+        return;
+      }
+      if (state.livekitUplinkStatsSamplerTimer) {
+        return;
+      }
+      pushDebugEvent(
+        'livekit.uplink.stats.sampler_started',
+        {
+          source,
+          interval_ms: LIVEKIT_UPLINK_STATS_SAMPLE_MS,
+          window_id: state.livekitWorkerTranscriptWatchdogWindowId || null
+        },
+        { category: 'realtime' }
+      );
+      state.livekitUplinkStatsSamplerTimer = setInterval(() => {
+        void sampleLivekitUplinkStats('interval');
+      }, LIVEKIT_UPLINK_STATS_SAMPLE_MS);
+      void sampleLivekitUplinkStats(source);
+    }
+
+    function clearLivekitUplinkStatsSampler(reason = null) {
+      if (state.livekitUplinkStatsSamplerTimer) {
+        clearInterval(state.livekitUplinkStatsSamplerTimer);
+        state.livekitUplinkStatsSamplerTimer = null;
+        if (reason) {
+          pushDebugEvent(
+            'livekit.uplink.stats.sampler_cleared',
+            {
+              reason,
+              window_id: state.livekitWorkerTranscriptWatchdogWindowId || null
+            },
+            { category: 'realtime' }
+          );
+        }
+      }
+      state.livekitUplinkStatsSamplerInFlight = false;
+    }
+
     function maybeStartLivekitLocalSttFallback(reason) {
       if (state.callModelProvider !== 'livekit') {
+        return false;
+      }
+      if (state.livekitDisableBrowserLocalSttFallback) {
+        pushDebugEvent(
+          'livekit.local_stt_fallback_blocked',
+          { reason: String(reason || 'worker_transcript_timeout') },
+          { category: 'realtime', level: 'warn' }
+        );
         return false;
       }
       if (state.speechRecognizer) {
@@ -791,14 +1015,27 @@ export function renderDemoPage() {
         return false;
       }
       clearLivekitWorkerTranscriptWatchdog(null);
+      const timeoutMs = livekitWorkerTranscriptWatchdogTimeoutMs();
+      state.livekitWorkerTranscriptWatchdogSeq += 1;
+      const windowId = 'watchdog_' + state.livekitWorkerTranscriptWatchdogSeq;
+      state.livekitWorkerTranscriptWatchdogWindowId = windowId;
+      state.livekitWorkerTranscriptWatchdogSource = source;
+      state.livekitWorkerTranscriptWatchdogStartedAtMs = Date.now();
       pushDebugEvent(
         'livekit.worker_transcript_watchdog.started',
         {
           source,
-          timeout_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS
+          timeout_ms: timeoutMs,
+          window_id: windowId,
+          turn_seq: state.assistantTurnSeq,
+          awaiting_since_ms: state.livekitAwaitingUserSpeechSinceMs > 0
+            ? Date.now() - state.livekitAwaitingUserSpeechSinceMs
+            : null,
+          last_worker_event_type: state.livekitWorkerTranscriptLastEventType || null
         },
         { category: 'realtime' }
       );
+      ensureLivekitUplinkStatsSampler('watchdog_start');
       state.livekitWorkerTranscriptWatchdogTimer = setTimeout(() => {
         state.livekitWorkerTranscriptWatchdogTimer = null;
         if (!shouldUseLivekitWorkerTranscriptWatchdog()) {
@@ -807,25 +1044,35 @@ export function renderDemoPage() {
         if (state.turnState !== TURN_STATES.AWAITING_USER_SPEECH) {
           return;
         }
+        if (state.livekitWorkerTranscriptWatchdogWindowId !== windowId) {
+          return;
+        }
         const elapsedSinceWorkerTranscriptMs = state.livekitWorkerTranscriptLastAtMs > 0
           ? Date.now() - state.livekitWorkerTranscriptLastAtMs
+          : null;
+        const awaitingElapsedMs = state.livekitAwaitingUserSpeechSinceMs > 0
+          ? Date.now() - state.livekitAwaitingUserSpeechSinceMs
           : null;
         pushDebugEvent(
           'livekit.worker_transcript_watchdog.timeout',
           {
             source,
-            timeout_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS,
-            elapsed_since_worker_transcript_ms: elapsedSinceWorkerTranscriptMs
+            timeout_ms: timeoutMs,
+            window_id: windowId,
+            awaiting_elapsed_ms: awaitingElapsedMs,
+            elapsed_since_worker_transcript_ms: elapsedSinceWorkerTranscriptMs,
+            last_worker_event_type: state.livekitWorkerTranscriptLastEventType || null
           },
           { category: 'realtime', level: 'warn' }
         );
         maybeStartLivekitLocalSttFallback('worker_transcript_timeout');
-      }, LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS);
+      }, timeoutMs);
       return true;
     }
 
-    function noteWorkerTranscriptObserved(source = 'unknown') {
+    function noteWorkerTranscriptObserved(source = 'unknown', eventType = null) {
       state.livekitWorkerTranscriptLastAtMs = Date.now();
+      state.livekitWorkerTranscriptLastEventType = String(eventType || source || 'unknown');
       if (state.livekitLocalSttFallbackActive && state.speechRecognizer) {
         pushDebugEvent(
           'livekit.local_stt_fallback_recovered',
@@ -962,8 +1209,10 @@ export function renderDemoPage() {
       }
       state.turnState = nextState;
       if (nextState === TURN_STATES.AWAITING_USER_SPEECH) {
+        state.livekitAwaitingUserSpeechSinceMs = Date.now();
         scheduleLivekitWorkerTranscriptWatchdog('turn_state:' + String(reason || 'unknown'));
       } else {
+        state.livekitAwaitingUserSpeechSinceMs = 0;
         clearLivekitWorkerTranscriptWatchdog('turn_state_exit:' + String(nextState));
       }
       pushDebugEvent(
@@ -1601,6 +1850,11 @@ export function renderDemoPage() {
     function clearForNextCall() {
       clearLivekitAgentReadyTimer(true);
       clearLivekitWorkerTranscriptWatchdog('reset_for_new_call');
+      clearLivekitUplinkStatsSampler('reset_for_new_call');
+      if (typeof state.livekitMicTrackCleanup === 'function') {
+        state.livekitMicTrackCleanup();
+      }
+      state.livekitMicTrackCleanup = null;
       state.callId = null;
       state.callScenarioId = null;
       state.callAgentMode = null;
@@ -1627,8 +1881,18 @@ export function renderDemoPage() {
       state.queuedAssistantResponseReason = null;
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDisableBrowserLocalSttFallback = LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT;
+      state.livekitSttProvider = null;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptWatchdogSeq = 0;
+      state.livekitWorkerTranscriptWatchdogWindowId = null;
+      state.livekitWorkerTranscriptWatchdogSource = null;
+      state.livekitWorkerTranscriptWatchdogStartedAtMs = 0;
       state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitWorkerTranscriptLastEventType = null;
+      state.livekitAwaitingUserSpeechSinceMs = 0;
+      state.livekitUplinkStatsSamplerTimer = null;
+      state.livekitUplinkStatsSamplerInFlight = false;
       state.livekitLocalSttFallbackActive = false;
       state.livekitLocalSttFallbackReason = null;
       state.livekitAgentReadyReceived = false;
@@ -1809,6 +2073,21 @@ export function renderDemoPage() {
         details.old_state = event.old_state || null;
         details.new_state = event.new_state || null;
       }
+      if (event.type.startsWith('livekit.stt.transcript')) {
+        details.is_final = Boolean(event.is_final);
+        details.transcript_chars = Number.isFinite(event.transcript_chars) ? event.transcript_chars : null;
+        details.language = event.language || null;
+        details.provider = event.provider || null;
+      }
+      if (typeof event.provider === 'string' && event.provider.trim()) {
+        details.provider = event.provider.trim();
+      }
+      if (typeof event.window_id === 'string' && event.window_id.trim()) {
+        details.window_id = event.window_id.trim();
+      }
+      if (typeof event.source === 'string' && event.source.trim()) {
+        details.source = event.source.trim();
+      }
       if (typeof event.transcript === 'string' && event.transcript.trim()) {
         details.transcript_preview = event.transcript.trim().slice(0, 120);
       }
@@ -1818,8 +2097,16 @@ export function renderDemoPage() {
       if (event.error?.reason_code) {
         details.error_reason_code = String(event.error.reason_code);
       }
+      if (event.warning?.message) {
+        details.warning_message = String(event.warning.message);
+      }
+      if (event.warning?.reason_code) {
+        details.warning_reason_code = String(event.warning.reason_code);
+      }
 
-      const level = event.type === 'error' || event.type === 'response.failed' ? 'error' : 'info';
+      const level = event.type === 'error' || event.type === 'response.failed'
+        ? 'error'
+        : (event.type === 'warning' ? 'warn' : 'info');
       pushDebugEvent('realtime.event', details, { category: 'realtime', level });
     }
 
@@ -1959,6 +2246,16 @@ export function renderDemoPage() {
         return;
       }
 
+      if (event.type === 'conversation.item.input_audio_transcription.partial' && event.transcript) {
+        if (isLivekitWorkerTurnManaged() || String(event.provider || '').trim() === 'livekit_worker_stt') {
+          noteWorkerTranscriptObserved(
+            'conversation.item.input_audio_transcription.partial',
+            event.type
+          );
+        }
+        return;
+      }
+
       if (event.type === 'conversation.item.input_audio_transcription.completed' && event.transcript) {
         const transcript = String(event.transcript || '').trim();
         if (!transcript) {
@@ -1966,7 +2263,10 @@ export function renderDemoPage() {
         }
 
         if (isLivekitWorkerTurnManaged() || String(event.provider || '').trim() === 'livekit_worker_stt') {
-          noteWorkerTranscriptObserved('conversation.item.input_audio_transcription.completed');
+          noteWorkerTranscriptObserved(
+            'conversation.item.input_audio_transcription.completed',
+            event.type
+          );
         }
 
         const acceptance = shouldAcceptUserTranscript(transcript);
@@ -2009,8 +2309,8 @@ export function renderDemoPage() {
       }
 
       if (event.type === 'livekit.stt.transcript.partial' || event.type === 'livekit.stt.transcript.final') {
-        if (String(event.type || '').endsWith('.final')) {
-          noteWorkerTranscriptObserved(event.type);
+        if (String(event.type || '').endsWith('.partial') || String(event.type || '').endsWith('.final')) {
+          noteWorkerTranscriptObserved(event.type, event.type);
         }
         return;
       }
@@ -2159,6 +2459,54 @@ export function renderDemoPage() {
           { provider: provider || null },
           { category: 'realtime' }
         );
+      };
+    }
+
+    function describeMicTrack(track, source = 'unknown') {
+      if (!track) {
+        return { source, available: false };
+      }
+      let settings = null;
+      if (typeof track.getSettings === 'function') {
+        try {
+          settings = track.getSettings();
+        } catch {}
+      }
+      return {
+        source,
+        track_id: track.id || null,
+        label: track.label || null,
+        enabled: typeof track.enabled === 'boolean' ? track.enabled : null,
+        muted: typeof track.muted === 'boolean' ? track.muted : null,
+        ready_state: track.readyState || null,
+        settings: settings || null
+      };
+    }
+
+    function attachLivekitMicTrackDebugHandlers(track) {
+      if (!track || typeof track.addEventListener !== 'function') {
+        return () => {};
+      }
+      const emit = (source) => {
+        pushDebugEvent(
+          'livekit.mic_track.state_changed',
+          describeMicTrack(track, source),
+          { category: 'realtime' }
+        );
+      };
+      const onMute = () => emit('mute');
+      const onUnmute = () => emit('unmute');
+      const onEnded = () => emit('ended');
+      track.addEventListener('mute', onMute);
+      track.addEventListener('unmute', onUnmute);
+      track.addEventListener('ended', onEnded);
+      emit('attached');
+      return () => {
+        try {
+          track.removeEventListener('mute', onMute);
+          track.removeEventListener('unmute', onUnmute);
+          track.removeEventListener('ended', onEnded);
+        } catch {}
       };
     }
 
@@ -2439,18 +2787,25 @@ export function renderDemoPage() {
       state.dc = null;
       state.livekitWorkerOwnsTurns = String(connectionPayload?.worker_turn_control || '').trim() === 'worker';
       state.livekitBrowserLocalSttEnabled = Boolean(connectionPayload?.browser_local_stt_enabled);
+      state.livekitDisableBrowserLocalSttFallback = connectionPayload?.disable_browser_local_stt_fallback !== undefined
+        ? Boolean(connectionPayload.disable_browser_local_stt_fallback)
+        : LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT;
       state.livekitDuplicateTranscriptCooldownMs = Number.parseInt(
         String(connectionPayload?.duplicate_transcript_cooldown_ms || LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS),
         10
       );
+      state.livekitSttProvider = String(connectionPayload?.stt_provider || '').trim() || null;
       attachRemoteAudioDebugHandlers('livekit');
       pushDebugEvent(
         'livekit.turn_control.mode',
         {
           worker_turn_control: state.livekitWorkerOwnsTurns,
           browser_local_stt_enabled: state.livekitBrowserLocalSttEnabled,
+          disable_browser_local_stt_fallback: state.livekitDisableBrowserLocalSttFallback,
           duplicate_transcript_cooldown_ms: effectiveDuplicateTranscriptCooldownMs(),
-          worker_transcript_watchdog_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS
+          stt_provider: state.livekitSttProvider,
+          worker_transcript_watchdog_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS,
+          worker_transcript_watchdog_initial_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_INITIAL_MS
         },
         { category: 'realtime' }
       );
@@ -2549,7 +2904,16 @@ export function renderDemoPage() {
       if (!localAudioTrack) {
         throw new Error('Microphone track unavailable');
       }
+      if (typeof state.livekitMicTrackCleanup === 'function') {
+        state.livekitMicTrackCleanup();
+      }
+      state.livekitMicTrackCleanup = attachLivekitMicTrackDebugHandlers(localAudioTrack);
       await room.localParticipant.publishTrack(localAudioTrack);
+      pushDebugEvent(
+        'livekit.mic_track.published',
+        describeMicTrack(localAudioTrack, 'publish_track'),
+        { category: 'realtime' }
+      );
 
       state.controlChannel = createLivekitControlChannel(room);
       maybeSendInitialGreetingAfterLivekitReady('control_channel_ready');
@@ -2599,7 +2963,12 @@ export function renderDemoPage() {
       pushDebugEvent('realtime.cleanup.start', null, { category: 'lifecycle' });
       clearLivekitAgentReadyTimer(true);
       clearLivekitWorkerTranscriptWatchdog('cleanup');
+      clearLivekitUplinkStatsSampler('cleanup');
       stopLocalSpeechRecognition();
+      if (typeof state.livekitMicTrackCleanup === 'function') {
+        state.livekitMicTrackCleanup();
+      }
+      state.livekitMicTrackCleanup = null;
       if (state.controlChannel && state.controlChannel !== state.dc) {
         try {
           state.controlChannel.close();
@@ -2649,8 +3018,18 @@ export function renderDemoPage() {
       state.queuedAssistantResponseReason = null;
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDisableBrowserLocalSttFallback = LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT;
+      state.livekitSttProvider = null;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptWatchdogSeq = 0;
+      state.livekitWorkerTranscriptWatchdogWindowId = null;
+      state.livekitWorkerTranscriptWatchdogSource = null;
+      state.livekitWorkerTranscriptWatchdogStartedAtMs = 0;
       state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitWorkerTranscriptLastEventType = null;
+      state.livekitAwaitingUserSpeechSinceMs = 0;
+      state.livekitUplinkStatsSamplerTimer = null;
+      state.livekitUplinkStatsSamplerInFlight = false;
       state.livekitLocalSttFallbackActive = false;
       state.livekitLocalSttFallbackReason = null;
       state.livekitAgentReadyReceived = false;
@@ -2725,8 +3104,21 @@ export function renderDemoPage() {
       state.queuedAssistantResponseReason = null;
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDisableBrowserLocalSttFallback = LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK_DEFAULT;
+      state.livekitSttProvider = null;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptWatchdogSeq = 0;
+      state.livekitWorkerTranscriptWatchdogWindowId = null;
+      state.livekitWorkerTranscriptWatchdogSource = null;
+      state.livekitWorkerTranscriptWatchdogStartedAtMs = 0;
       state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitWorkerTranscriptLastEventType = null;
+      state.livekitAwaitingUserSpeechSinceMs = 0;
+      clearLivekitUplinkStatsSampler('call_start_requested');
+      if (typeof state.livekitMicTrackCleanup === 'function') {
+        state.livekitMicTrackCleanup();
+      }
+      state.livekitMicTrackCleanup = null;
       state.livekitLocalSttFallbackActive = false;
       state.livekitLocalSttFallbackReason = null;
       clearLivekitAgentReadyTimer(true);
@@ -2851,9 +3243,11 @@ export function renderDemoPage() {
         startedAt: state.startedAt,
         stoppedAt: new Date().toISOString(),
         transcriptTurns: state.transcriptTurns.slice(),
+        runtimeEvents: collectLivekitRuntimeEventsForCall(state.callId),
         stopReason: reason,
         livekitFailureReason: state.livekitFailureReason
       };
+      const finalizeRuntimeEventCount = Array.isArray(finalizeSnapshot.runtimeEvents) ? finalizeSnapshot.runtimeEvents.length : 0;
 
       setPhase(PHASES.STARTING);
       setStatus('Stopping live call...', false);
@@ -2875,7 +3269,8 @@ export function renderDemoPage() {
         {
           call_id: finalizeSnapshot.callId,
           reason,
-          livekit_failure_reason: finalizeSnapshot.livekitFailureReason || null
+          livekit_failure_reason: finalizeSnapshot.livekitFailureReason || null,
+          runtime_event_count: finalizeRuntimeEventCount
         },
         { category: 'lifecycle' }
       );
@@ -2894,7 +3289,9 @@ export function renderDemoPage() {
         return;
       }
 
-      if (!hasSubstantiveTranscript(pending.transcriptTurns)) {
+      const hasTranscript = hasSubstantiveTranscript(pending.transcriptTurns);
+      const hasRuntimeEvidence = Array.isArray(pending.runtimeEvents) && pending.runtimeEvents.length > 0;
+      if (!hasTranscript && !hasRuntimeEvidence) {
         clearForNextCall();
         setPhase(PHASES.IDLE);
         setStatus('No transcript captured. Ready for next call.', false);
@@ -2902,14 +3299,15 @@ export function renderDemoPage() {
       }
 
       setPhase(PHASES.SAVING);
-      setStatus('Saving structured log...', false);
+      setStatus(hasTranscript ? 'Saving structured log...' : 'Saving runtime diagnostics...', false);
       pushDebugEvent(
         'call.finalize_requested',
         {
           call_id: pending.callId,
           scenario_id: pending.scenarioId,
           model_id: pending.modelId || null,
-          transcript_turn_count: pending.transcriptTurns.length
+          transcript_turn_count: pending.transcriptTurns.length,
+          runtime_event_count: Array.isArray(pending.runtimeEvents) ? pending.runtimeEvents.length : 0
         },
         { category: 'lifecycle', callId: pending.callId }
       );
@@ -2927,6 +3325,7 @@ export function renderDemoPage() {
             started_at: pending.startedAt,
             ended_at: pending.stoppedAt || new Date().toISOString(),
             transcript_turns: pending.transcriptTurns,
+            runtime_events: Array.isArray(pending.runtimeEvents) ? pending.runtimeEvents : [],
             stop_reason: pending.stopReason || null,
             livekit_failure_reason: pending.livekitFailureReason || null
           })

@@ -149,3 +149,110 @@ Environment: `https://kallio.clawflip.shop/demo`
 
 Note:
 - During SSH-run `curl` invocations, an intermittent local process kill (`exit 137`) was observed for `POST /api/voice/session`. Backend and worker logs still confirm successful request handling and dispatch on the same validation window.
+
+---
+
+## Hotfix Addendum - LiveKit STT Root Cause Work (No Fallback Masking)
+
+Date: 2026-02-19
+Environment: `https://kallio.clawflip.shop/demo`
+
+### Why this release
+- Calls showed healthy mic publish + uplink, but worker STT events were missing during `awaiting_user_speech`.
+- Browser local STT fallback masked the worker failure and delayed diagnosis.
+
+### Changes implemented
+1. STT provider control in runtime config
+- Added:
+  - `LIVEKIT_STT_PROVIDER` (`deepgram` or `openai`)
+  - `DEEPGRAM_API_KEY`
+  - `DEEPGRAM_STT_MODEL` (default `nova-3`)
+  - `DEEPGRAM_STT_LANGUAGE` (default `multi`)
+  - `LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK` (default `true`)
+
+2. Worker STT pipeline hardening (`app/agent/livekit_worker.py`)
+- Added provider-based STT initialization (Deepgram default, OpenAI optional).
+- Added explicit provider failure classification:
+  - `stt_provider_unavailable`
+  - `deepgram_plugin_missing`
+  - `deepgram_api_key_missing`
+  - `openai_stt_init_failed:*`
+- Worker now fails loudly on unavailable STT provider instead of silently degrading.
+- Extended emitted diagnostics:
+  - `stt_provider_requested`
+  - `stt_provider_effective`
+  - `stt_provider_issue`
+
+3. Browser fallback behavior (`app/src/demo-page.js`)
+- Added hard gate to block automatic local STT fallback when disabled.
+- New warning event when blocked:
+  - `livekit.local_stt_fallback_blocked`
+- Added richer turn-control telemetry:
+  - `disable_browser_local_stt_fallback`
+  - `stt_provider`
+
+4. Persistent runtime diagnostics (`app/src/db.js`, `app/src/server.js`, `app/sql/supabase_schema.sql`)
+- Added `livekit_runtime_events` table and indexes.
+- Browser now sends filtered runtime evidence with finalize payload.
+- Server persists runtime events per call, with schema-not-ready fallback safety.
+
+5. Documentation and tests
+- Updated environment and dependency docs in `app/README.md` and `app/.env.local.example`.
+- Extended regression coverage in `app/tests/demo-realtime-flow.test.js`.
+
+### Deployment and verification
+- Code synced to VM and both services restarted:
+  - `kallio=active`
+  - `kallio-livekit-worker=active`
+- Verified deployed code markers on VM:
+  - STT provider config and fallback disable flags
+  - runtime-event persistence path
+- Applied Supabase migration for `livekit_runtime_events`.
+- Installed worker plugin dependency on VM:
+  - `livekit-plugins-deepgram`
+- Verified worker startup preload includes:
+  - `livekit.plugins.deepgram`
+
+### Runtime env note
+- VM did not have `DEEPGRAM_API_KEY` set at deploy time.
+- To avoid service interruption, VM was configured to:
+  - `LIVEKIT_STT_PROVIDER=openai`
+  - `LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK=true`
+  - `OPENAI_STT_MODEL=gpt-4o-mini-transcribe`
+  - `OPENAI_STT_LANGUAGE=en`
+- This keeps fallback disabled and preserves root-cause visibility while Deepgram key onboarding is pending.
+
+---
+
+## Post-Deploy Verification Addendum - Worker Transcript Still Missing Pre-Fallback
+
+Date: 2026-02-19
+Environment: `https://kallio.clawflip.shop/demo`
+Reference room: `kallio-demo-flat_outbound-224deba6`
+
+### What was confirmed
+- Browser mic track was live and published:
+  - `livekit.mic_track.state_changed` (`ready_state=live`, `enabled=true`, `muted=false`)
+  - `livekit.mic_track.published`
+- Uplink transport was healthy during listening windows:
+  - repeated `livekit.uplink.stats.sample` with continuously increasing `bytes_sent` and `packets_sent`
+  - low RTT/jitter and no retransmit spikes
+
+### What still failed
+- During `awaiting_user_speech`, no worker transcript final events arrived.
+- Watchdog warning fired first:
+  - `worker_transcript_missing_during_listening`
+- Then fallback path activated after timeout:
+  - `livekit.local_stt_fallback_enabled` (reason: `worker_transcript_timeout`)
+- User speech was then accepted via local fallback provider:
+  - `provider: livekit_local_stt`
+
+### Additional runtime signal observed
+- Recoverable TTS provider network error was seen once:
+  - `tts_error ... APIConnectionError('Connection error.', retryable=True)`
+- This affected one response generation step but did not explain the upstream transcript-missing condition.
+
+### Current conclusion
+- The issue is not browser microphone capture or WebRTC uplink.
+- The failing segment is worker-side transcript production/propagation before fallback engages.
+- New telemetry now clearly isolates this boundary and confirms fallback is only masking the worker transcript gap.

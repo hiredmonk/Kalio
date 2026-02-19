@@ -15,6 +15,7 @@ import {
   upsertAgentConfig,
   createCallRecord,
   finalizeCallRecord,
+  insertLivekitRuntimeEvents,
   getCallRecordByExternalId,
   listRecentCalls,
   deleteOldCalls
@@ -152,6 +153,15 @@ function modelAvailability(model) {
     const speakerCompatibility = validateSarvamSpeakerForModel(config.sarvamTtsModel, config.sarvamSpeaker);
     if (!speakerCompatibility.compatible) {
       return { available: false, reason: speakerCompatibility.reason };
+    }
+    if (config.livekitSttProvider !== 'deepgram' && config.livekitSttProvider !== 'openai') {
+      return { available: false, reason: 'LIVEKIT_STT_PROVIDER must be "deepgram" or "openai"' };
+    }
+    if (config.livekitSttProvider === 'deepgram' && !config.deepgramConfigured) {
+      return { available: false, reason: 'DEEPGRAM_API_KEY is missing or placeholder' };
+    }
+    if (config.livekitSttProvider === 'openai' && !config.openaiConfigured) {
+      return { available: false, reason: 'OPENAI_API_KEY is missing or placeholder' };
     }
     return { available: true, reason: null };
   }
@@ -299,6 +309,13 @@ function createLivekitConnection({
       speaker: config.sarvamSpeaker,
       target_language_code: config.sarvamTargetLanguageCode
     },
+    stt: {
+      provider: config.livekitSttProvider,
+      deepgram_model: config.deepgramSttModel,
+      deepgram_language: config.deepgramSttLanguage,
+      openai_model: config.openaiSttModel,
+      openai_language: config.openaiSttLanguage,
+    },
     instructions
   });
 
@@ -327,7 +344,9 @@ function createLivekitConnection({
         agent_ready_timeout_ms: config.livekitAgentReadyTimeoutMs,
         worker_turn_control: 'worker',
         browser_local_stt_enabled: config.livekitBrowserLocalSttEnabled,
-        duplicate_transcript_cooldown_ms: config.livekitDuplicateTranscriptCooldownMs
+        disable_browser_local_stt_fallback: config.livekitDisableBrowserLocalSttFallback,
+        duplicate_transcript_cooldown_ms: config.livekitDuplicateTranscriptCooldownMs,
+        stt_provider: config.livekitSttProvider,
       }
     }
   };
@@ -834,7 +853,11 @@ fastify.get('/', async (_request, reply) => {
 });
 
 fastify.get('/demo', async (_request, reply) => {
-  reply.type('text/html').send(renderDemoPage());
+  reply.type('text/html').send(
+    renderDemoPage({
+      livekitDisableBrowserLocalSttFallback: config.livekitDisableBrowserLocalSttFallback,
+    }),
+  );
 });
 
 fastify.get('/api/scenarios', async () => {
@@ -976,6 +999,7 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
   const startedAt = body.started_at || persistedCall?.started_at || nowIso();
   const endedAt = body.ended_at || nowIso();
   const transcriptTurns = Array.isArray(body.transcript_turns) ? body.transcript_turns : [];
+  const runtimeEvents = Array.isArray(body.runtime_events) ? body.runtime_events : [];
   const livekitFailureReasonRaw = String(body.livekit_failure_reason || persistedCall?.livekit_failure_reason || '').trim();
   const livekitFailureReason = livekitFailureReasonRaw || null;
 
@@ -986,6 +1010,7 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       agent_mode: agentMode,
       model_id: modelId,
       transcript_turn_count: transcriptTurns.length,
+      runtime_event_count: runtimeEvents.length,
       livekit_failure_reason: livekitFailureReason
     },
     'Finalize call request received'
@@ -1078,10 +1103,38 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       agent_mode: agentMode,
       model_id: modelId,
       outcome: structured.outcome,
+      runtime_event_count: runtimeEvents.length,
       livekit_failure_reason: livekitFailureReason
     },
     'Finalize call completed'
   );
+
+  if (runtimeEvents.length > 0) {
+    try {
+      const runtimeEventResult = await insertLivekitRuntimeEvents({
+        callId,
+        events: runtimeEvents,
+      });
+      fastify.log.info(
+        {
+          call_id: callId,
+          runtime_event_count: runtimeEvents.length,
+          runtime_event_inserted: runtimeEventResult.inserted,
+          runtime_event_status: runtimeEventResult.skipped || 'ok',
+        },
+        'LiveKit runtime events persisted'
+      );
+    } catch (error) {
+      fastify.log.warn(
+        {
+          err: error,
+          call_id: callId,
+          runtime_event_count: runtimeEvents.length,
+        },
+        'Failed to persist LiveKit runtime events'
+      );
+    }
+  }
 
   return {
     call_id: callId,
