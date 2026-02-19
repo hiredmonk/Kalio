@@ -1,7 +1,7 @@
 # Kallio MVP (Voice Agent)
 
 Node.js backend for:
-- Browser-first OpenAI Realtime demo console (v2 MVP)
+- Browser-first multi-runtime demo console (OpenAI Realtime + LiveKit/Sarvam)
 - Exotel -> OpenAI Realtime voice bridging (kept for future PSTN phase)
 
 ## Endpoints
@@ -9,7 +9,9 @@ Node.js backend for:
 - `GET /` (redirects to demo console)
 - `GET /demo` (browser voice demo UI)
 - `GET /api/scenarios`
+- `GET /api/models`
 - `GET /api/knowledge/graph`
+- `POST /api/voice/session`
 - `POST /api/realtime/session`
 - `POST /api/calls/:callId/finalize`
 - `GET /api/calls`
@@ -32,20 +34,38 @@ Open demo console:
 
 ## Browser demo flow (no phone number required)
 1. Open `/demo`.
-2. Click one of 4 scenarios:
+2. Select call runtime from dropdown:
+   - OpenAI GPT Realtime Mini
+   - LiveKit + Sarvam bulbul:v3
+3. Click one of 4 scenarios:
    - Flat Outbound
    - Flat Inbound
    - Plot Outbound
    - Plot Inbound
-3. Click `Start Voice Demo` and allow microphone.
-4. Speak naturally; transcript updates live.
-5. Click `Stop` to end the live call.
-6. Click `New Call` to save the transcript to logs and reset the UI for the next call.
-7. Click any saved log row to open its structured output and transcript in the UI.
+4. Click `Start Voice Demo` and allow microphone.
+5. Speak naturally; transcript updates live.
+6. Click `Stop` to end the live call.
+7. Click `New Call` to save the transcript to logs and reset the UI for the next call.
+8. Click any saved log row to open its structured output and transcript in the UI.
 
 ## Environment
 Copy `.env.local` and replace placeholders:
 - `OPENAI_API_KEY`
+- `OPENAI_REALTIME_MODEL` (optional, default `gpt-realtime-mini`)
+- `DEMO_MODEL_DEFAULT_ID` (optional, default `openai_realtime_mini`)
+- `ENABLE_LIVEKIT_MODEL` (optional, default `true`)
+- `LIVEKIT_URL`
+- `LIVEKIT_API_KEY`
+- `LIVEKIT_API_SECRET`
+- `LIVEKIT_TOKEN_TTL_SECONDS` (optional, default `900`)
+- `LIVEKIT_AGENT_DISPATCH_URL` (optional, defaults to `<LIVEKIT_URL>/twirp/livekit.AgentDispatchService/CreateDispatch`)
+- `LIVEKIT_AGENT_DISPATCH_TOKEN_TTL_SECONDS` (optional, default `120`)
+- `LIVEKIT_AGENT_NAME` (optional, default `kallio_livekit_agent`; must match worker `agent_name` for dispatch)
+- `LIVEKIT_AGENT_READY_TIMEOUT_MS` (optional, default `8000`; browser fail-fast if no agent signal)
+- `LIVEKIT_WORKER_PORT` (optional, default `8091`; avoids conflict with other services using `8081`)
+- `SARVAM_TTS_MODEL` (must be `bulbul:v3` for LiveKit runtime)
+- `SARVAM_SPEAKER` (recommended `shubh`)
+- `SARVAM_TARGET_LANGUAGE_CODE` (optional, default `en-IN`)
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
 - `EXOTEL_*`
@@ -60,6 +80,49 @@ Copy `.env.local` and replace placeholders:
 
 All runtime dependencies are loaded from `.env.local` via `dotenv`.
 
+## Sarvam + LiveKit smoke test
+This repo includes a small script to validate:
+- Sarvam backend TTS support (`bulbul:v3`)
+- Sarvam streaming support over WebSocket
+- LiveKit Sarvam plugin support (separate from direct Sarvam HTTP/WS)
+
+Detailed integration findings and architecture notes are documented in
+`../Prd/VoiceAgent_LiveKit_Sarvam_Bridge_Guide.md`.
+
+Install Python dependencies:
+```bash
+cd app
+python3 -m pip install websockets "livekit-agents[sarvam]"
+```
+
+Run all checks:
+```bash
+cd app
+python3 scripts/sarvam_livekit_smoke.py --check all
+```
+
+Run checks individually:
+```bash
+python3 scripts/sarvam_livekit_smoke.py --check sarvam-http
+python3 scripts/sarvam_livekit_smoke.py --check sarvam-ws
+python3 scripts/sarvam_livekit_smoke.py --check livekit-plugin
+```
+
+JSON output:
+```bash
+python3 scripts/sarvam_livekit_smoke.py --check all --output json
+```
+
+Run LiveKit worker (for `livekit_sarvam_bulbul_v3` dropdown option):
+```bash
+cd app
+python3 -m pip install "livekit-agents[sarvam,openai,silero]"
+python3 agent/livekit_worker.py dev
+```
+
+LiveKit runtime contract:
+`../Prd/VoiceAgent_LiveKit_Runtime_Contract.md`
+
 ## Supabase setup
 Run `sql/supabase_schema.sql` in Supabase SQL editor.
 
@@ -72,8 +135,18 @@ rsync -az app/ ubuntu@141.148.218.107:/home/ubuntu/Kallio/app/
 cd /home/ubuntu/Kallio/app
 npm ci
 sudo cp systemd/kallio.service /etc/systemd/system/kallio.service
+python3 -m pip install "livekit-agents[sarvam,openai,silero]"
+sudo cp systemd/kallio-livekit-worker.service /etc/systemd/system/kallio-livekit-worker.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now kallio
+sudo systemctl enable --now kallio-livekit-worker
+```
+
+Check service health:
+```bash
+sudo systemctl status kallio --no-pager
+sudo systemctl status kallio-livekit-worker --no-pager
+sudo journalctl -u kallio-livekit-worker -n 80 --no-pager
 ```
 
 Nginx template is at `nginx/kallio.clawflip.shop.conf`.

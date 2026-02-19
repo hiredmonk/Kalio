@@ -113,6 +113,28 @@ export function renderDemoPage() {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    .model-picker {
+      margin-bottom: 12px;
+    }
+
+    .model-picker select {
+      width: 100%;
+      border: 1px solid #c8b79c;
+      border-radius: 10px;
+      padding: 10px;
+      font: inherit;
+      background: #fffaf0;
+      color: var(--ink);
+    }
+
+    .model-note {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--ink-soft);
+      line-height: 1.3;
+      min-height: 30px;
+    }
+
     .scenario-btn {
       border: 1px solid #cebea6;
       border-radius: 12px;
@@ -442,13 +464,18 @@ export function renderDemoPage() {
     <section class="hero">
       <h1>Jaipur Builder Voice Agent Demo</h1>
       <p class="subhead">
-        Browser-only GPT Realtime Mini demo. The human always speaks as the customer, the AI only speaks as the agent. Use headphones to reduce echo loops and keep turns clean.
+        Browser voice demo with selectable runtime (OpenAI Realtime Mini or LiveKit + Sarvam bulbul:v3). The human always speaks as the customer, the AI only speaks as the agent.
       </p>
     </section>
 
     <main class="grid">
       <section class="card">
         <h2>Scenario Control</h2>
+        <div class="model-picker">
+          <p class="mini-label">Call Runtime</p>
+          <select id="model-select"></select>
+          <div id="model-note" class="model-note"></div>
+        </div>
         <p class="mini-label">4 Quick Demo Buttons</p>
         <div id="scenario-grid" class="scenario-grid"></div>
       </section>
@@ -506,6 +533,7 @@ export function renderDemoPage() {
     const SHORT_TRANSCRIPT_MAX_CHARS = 8;
     const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
     const TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD = 0.82;
+    const LIVEKIT_AGENT_READY_TIMEOUT_MS_DEFAULT = 8000;
     const GREETING_ONLY_TOKENS = new Set([
       'hi',
       'hello',
@@ -517,18 +545,26 @@ export function renderDemoPage() {
     ]);
 
     const state = {
+      models: [],
+      selectedModelId: null,
       scenarios: [],
       selectedScenarioId: null,
       transcriptTurns: [],
       callId: null,
       callScenarioId: null,
       callAgentMode: null,
+      callModelId: null,
+      callModelProvider: null,
+      callRuntimeTransport: null,
       startedAt: null,
       pendingFinalization: null,
       phase: PHASES.IDLE,
       pc: null,
       dc: null,
+      controlChannel: null,
       micStream: null,
+      livekitRoom: null,
+      speechRecognizer: null,
       lastTurnKey: null,
       initialGreetingSent: false,
       turnState: TURN_STATES.CALL_ENDED,
@@ -543,6 +579,10 @@ export function renderDemoPage() {
       lastAssistantTranscriptAtMs: 0,
       lastAcceptedUserTranscriptNormalized: '',
       lastAcceptedUserTranscriptAtMs: 0,
+      queuedAssistantResponseReason: null,
+      livekitAgentReadyTimer: null,
+      livekitAgentReadyReceived: false,
+      livekitExpectedRoomName: null,
       realtimeDeltaEventCount: 0,
       debugEvents: [],
       debugSeq: 0,
@@ -552,6 +592,8 @@ export function renderDemoPage() {
 
     const transcriptEl = document.getElementById('transcript');
     const scenarioGridEl = document.getElementById('scenario-grid');
+    const modelSelectEl = document.getElementById('model-select');
+    const modelNoteEl = document.getElementById('model-note');
     const statusTextEl = document.getElementById('status-text');
     const liveDotEl = document.getElementById('live-dot');
     const summaryGridEl = document.getElementById('summary-grid');
@@ -675,6 +717,74 @@ export function renderDemoPage() {
       }
 
       renderDebugEvents();
+    }
+
+    function clearLivekitAgentReadyTimer(resetReadyState = false) {
+      if (state.livekitAgentReadyTimer) {
+        clearTimeout(state.livekitAgentReadyTimer);
+      }
+      state.livekitAgentReadyTimer = null;
+      if (resetReadyState) {
+        state.livekitAgentReadyReceived = false;
+        state.livekitExpectedRoomName = null;
+      }
+    }
+
+    function markLivekitAgentReady(signal, details = null) {
+      if (state.callModelProvider !== 'livekit') {
+        return;
+      }
+      if (state.livekitAgentReadyReceived) {
+        return;
+      }
+      state.livekitAgentReadyReceived = true;
+      clearLivekitAgentReadyTimer(false);
+      pushDebugEvent(
+        'livekit.agent_ready',
+        {
+          signal: signal || 'unknown',
+          room_name: state.livekitExpectedRoomName || null,
+          details: details || null
+        },
+        { category: 'realtime' }
+      );
+    }
+
+    function scheduleLivekitAgentReadyTimeout(timeoutMs, roomName) {
+      clearLivekitAgentReadyTimer(false);
+      if (state.livekitAgentReadyReceived) {
+        return;
+      }
+      const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.max(1000, Math.floor(timeoutMs))
+        : LIVEKIT_AGENT_READY_TIMEOUT_MS_DEFAULT;
+      state.livekitExpectedRoomName = roomName || null;
+      pushDebugEvent(
+        'livekit.agent_ready_waiting',
+        { timeout_ms: safeTimeoutMs, room_name: state.livekitExpectedRoomName },
+        { category: 'realtime' }
+      );
+      state.livekitAgentReadyTimer = setTimeout(() => {
+        state.livekitAgentReadyTimer = null;
+        if (state.phase !== PHASES.LIVE || state.callModelProvider !== 'livekit' || state.livekitAgentReadyReceived) {
+          return;
+        }
+        pushDebugEvent(
+          'livekit.agent_unavailable',
+          { timeout_ms: safeTimeoutMs, room_name: state.livekitExpectedRoomName },
+          { category: 'realtime', level: 'error' }
+        );
+        setStatus('LiveKit agent unavailable. Call stopped before assistant joined.', false);
+        Promise.resolve(
+          stopDemoCall('livekit_agent_unavailable_timeout', 'LiveKit agent unavailable. Click New Call to save and reset.')
+        ).catch((error) => {
+          pushDebugEvent(
+            'livekit.agent_unavailable_stop_failed',
+            { message: String(error?.message || error) },
+            { category: 'realtime', level: 'error' }
+          );
+        });
+      }, safeTimeoutMs);
     }
 
     function setTurnState(nextState, reason) {
@@ -850,7 +960,7 @@ export function renderDemoPage() {
     }
 
     function requestAssistantResponse(reason) {
-      if (!state.dc || state.dc.readyState !== 'open') {
+      if (!state.controlChannel || state.controlChannel.readyState !== 'open') {
         pushDebugEvent(
           'response.create.skipped_channel_closed',
           { reason, turn_state: state.turnState },
@@ -864,7 +974,7 @@ export function renderDemoPage() {
       setTurnState(TURN_STATES.ASSISTANT_RESPONDING, reason || 'assistant_response_request');
 
       try {
-        state.dc.send(
+        state.controlChannel.send(
           JSON.stringify({
             type: 'response.create',
             response: {}
@@ -895,6 +1005,56 @@ export function renderDemoPage() {
       }
     }
 
+    function queueAssistantResponse(reason, source = 'unknown') {
+      const safeReason = String(reason || 'after_user_transcript');
+      if (state.queuedAssistantResponseReason) {
+        pushDebugEvent(
+          'response.create.already_queued',
+          {
+            queued_reason: state.queuedAssistantResponseReason,
+            source
+          },
+          { category: 'turns' }
+        );
+        return false;
+      }
+
+      state.queuedAssistantResponseReason = safeReason;
+      pushDebugEvent(
+        'response.create.queued',
+        {
+          reason: safeReason,
+          source,
+          active_response_id: state.activeResponseId
+        },
+        { category: 'turns' }
+      );
+      return true;
+    }
+
+    function maybeDispatchQueuedAssistantResponse(source = 'unknown') {
+      if (!state.queuedAssistantResponseReason) {
+        return false;
+      }
+
+      if (state.activeResponseId || state.cancelInFlight || state.turnState === TURN_STATES.ASSISTANT_RESPONDING) {
+        return false;
+      }
+
+      const reason = state.queuedAssistantResponseReason;
+      state.queuedAssistantResponseReason = null;
+      pushDebugEvent(
+        'response.create.dequeued',
+        { reason, source },
+        { category: 'turns' }
+      );
+      return requestAssistantResponse(reason);
+    }
+
+    function activeModel() {
+      return state.models.find((item) => item.id === state.selectedModelId) || null;
+    }
+
     function activeScenario() {
       return state.scenarios.find((item) => item.id === state.selectedScenarioId) || null;
     }
@@ -918,6 +1078,45 @@ export function renderDemoPage() {
       return state.phase === PHASES.STARTING || state.phase === PHASES.LIVE || state.phase === PHASES.SAVING;
     }
 
+    function renderModels() {
+      if (!modelSelectEl) {
+        return;
+      }
+
+      const locked = isScenarioLocked();
+      if (!Array.isArray(state.models) || !state.models.length) {
+        modelSelectEl.disabled = true;
+        modelSelectEl.innerHTML = '<option value="">No models available</option>';
+        if (modelNoteEl) {
+          modelNoteEl.textContent = 'No call runtime available.';
+        }
+        return;
+      }
+
+      const current = activeModel();
+      modelSelectEl.disabled = locked;
+      modelSelectEl.innerHTML = state.models
+        .map((model) => {
+          const selectedAttr = model.id === state.selectedModelId ? ' selected' : '';
+          const disabledAttr = model.available ? '' : ' disabled';
+          const suffix = model.available ? '' : ' (Unavailable)';
+          return '<option value="' + escapeHtml(model.id) + '"' + selectedAttr + disabledAttr + '>' +
+            escapeHtml(model.label + suffix) +
+            '</option>';
+        })
+        .join('');
+
+      if (modelNoteEl) {
+        if (!current) {
+          modelNoteEl.textContent = 'Select a call runtime.';
+        } else if (current.available) {
+          modelNoteEl.textContent = current.provider + ' • ' + current.runtime_transport + ' • ' + current.connection_type;
+        } else {
+          modelNoteEl.textContent = current.unavailable_reason || 'Selected model is unavailable.';
+        }
+      }
+    }
+
     function setPhase(nextPhase) {
       const previousPhase = state.phase;
       state.phase = nextPhase;
@@ -934,17 +1133,19 @@ export function renderDemoPage() {
 
     function renderControls() {
       const scenario = activeScenario();
+      const model = activeModel();
       const hasViewState =
         Boolean(state.selectedLogCallId) ||
         Boolean(state.pendingFinalization) ||
         state.transcriptTurns.length > 0;
 
-      startBtn.disabled = !(state.phase === PHASES.IDLE && Boolean(scenario));
+      startBtn.disabled = !(state.phase === PHASES.IDLE && Boolean(scenario) && Boolean(model?.available));
       stopBtn.disabled = state.phase !== PHASES.LIVE;
       newCallBtn.disabled = !(
         state.phase === PHASES.STOPPED_UNSAVED ||
         (state.phase === PHASES.IDLE && hasViewState)
       );
+      renderModels();
     }
 
     function normalizeTranscriptTurns(turns) {
@@ -1059,8 +1260,10 @@ export function renderDemoPage() {
       }
 
       const scenario = activeScenario();
+      const model = activeModel();
       if (scenario) {
-        scenarioHintEl.textContent = 'Selected: ' + scenario.label + ' • Goal: ' + scenario.goal + ' • Human speaks as customer.';
+        const modelLabel = model ? model.label : 'No model selected';
+        scenarioHintEl.textContent = 'Selected: ' + scenario.label + ' • Model: ' + modelLabel + ' • Goal: ' + scenario.goal + ' • Human speaks as customer.';
       } else {
         scenarioHintEl.textContent = 'Select a scenario. AI gives one greeting, then waits for the human customer.';
       }
@@ -1186,6 +1389,7 @@ export function renderDemoPage() {
           return '<div class="log-row' + clickableClass + selectedClass + '"' + idAttr + '>' +
             '<div><span class="pill">' + escapeHtml(row.scenario_id || 'scenario') + '</span>' +
             '<span class="pill">' + escapeHtml(row.agent_mode || 'mode') + '</span>' +
+            '<span class="pill">' + escapeHtml(row.model_id || 'model') + '</span>' +
             '<span class="pill">' + escapeHtml(row.outcome || 'other') + '</span></div>' +
             '<div><b>' + escapeHtml(row.summary || 'No summary') + '</b></div>' +
             '<div style="color:#5e6e83;">' + escapeHtml(created) + '</div>' +
@@ -1207,9 +1411,13 @@ export function renderDemoPage() {
     }
 
     function clearForNextCall() {
+      clearLivekitAgentReadyTimer(true);
       state.callId = null;
       state.callScenarioId = null;
       state.callAgentMode = null;
+      state.callModelId = null;
+      state.callModelProvider = null;
+      state.callRuntimeTransport = null;
       state.startedAt = null;
       state.pendingFinalization = null;
       state.transcriptTurns = [];
@@ -1227,12 +1435,54 @@ export function renderDemoPage() {
       state.lastAssistantTranscriptAtMs = 0;
       state.lastAcceptedUserTranscriptNormalized = '';
       state.lastAcceptedUserTranscriptAtMs = 0;
+      state.queuedAssistantResponseReason = null;
+      state.livekitAgentReadyReceived = false;
+      state.livekitExpectedRoomName = null;
       setTurnState(TURN_STATES.CALL_ENDED, 'reset_for_new_call');
       renderStructuredExtraction(null);
       renderTranscript();
       renderLogs(state.logRows);
       renderControls();
       pushDebugEvent('call.reset_for_new_call', null, { category: 'lifecycle' });
+    }
+
+    function chooseDefaultModel(models) {
+      if (!Array.isArray(models) || !models.length) {
+        return null;
+      }
+      const preferred = models.find((model) => model.is_default && model.available);
+      if (preferred) {
+        return preferred.id;
+      }
+      const firstAvailable = models.find((model) => model.available);
+      if (firstAvailable) {
+        return firstAvailable.id;
+      }
+      return models[0].id;
+    }
+
+    async function loadModels() {
+      const res = await fetch('/api/models');
+      if (!res.ok) {
+        throw new Error('Unable to load models');
+      }
+      const data = await res.json();
+      state.models = Array.isArray(data) ? data : [];
+      if (!state.models.length) {
+        state.selectedModelId = null;
+      } else if (!state.selectedModelId || !state.models.some((item) => item.id === state.selectedModelId)) {
+        state.selectedModelId = chooseDefaultModel(state.models);
+      }
+      renderModels();
+      renderControls();
+      pushDebugEvent(
+        'models.loaded',
+        {
+          count: state.models.length,
+          selected_model_id: state.selectedModelId
+        },
+        { category: 'lifecycle' }
+      );
     }
 
     async function loadScenarios() {
@@ -1269,7 +1519,7 @@ export function renderDemoPage() {
     }
 
     function sendResponseCancel(source = 'unknown') {
-      if (!state.dc || state.dc.readyState !== 'open') {
+      if (!state.controlChannel || state.controlChannel.readyState !== 'open') {
         return false;
       }
 
@@ -1312,7 +1562,7 @@ export function renderDemoPage() {
       }
 
       try {
-        state.dc.send(JSON.stringify({ type: 'response.cancel' }));
+        state.controlChannel.send(JSON.stringify({ type: 'response.cancel' }));
         state.cancelInFlight = true;
         state.lastCancelAtMs = now;
         pushDebugEvent(
@@ -1374,6 +1624,9 @@ export function renderDemoPage() {
       if (!event || !event.type) {
         return;
       }
+      if (event._provider === 'livekit') {
+        markLivekitAgentReady('event:' + event.type, { from: event._from || null, topic: event._topic || null });
+      }
       maybeLogRealtimeEvent(event);
 
       if (event.type === 'session.updated') {
@@ -1391,6 +1644,7 @@ export function renderDemoPage() {
         const errorMessage = String(event.error?.message || '');
         if (errorMessage.toLowerCase().includes('no active response found')) {
           clearActiveResponse('cancel_failed_no_active');
+          maybeDispatchQueuedAssistantResponse('cancel_failed_no_active');
           pushDebugEvent(
             'response.cancel.reconciled',
             { error_message: errorMessage.slice(0, 200) },
@@ -1408,7 +1662,17 @@ export function renderDemoPage() {
       }
 
       if (event.type === 'response.created') {
+        const hasPendingReason = Boolean(state.pendingAssistantReason);
         markResponseActive(event, 'response_created');
+        if (!hasPendingReason) {
+          pushDebugEvent(
+            'assistant.unexpected_response_created',
+            { response_id: state.activeResponseId },
+            { category: 'turns', level: 'warn' }
+          );
+          sendResponseCancel('unexpected_response_created');
+          return;
+        }
         setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'response_created');
         return;
       }
@@ -1431,6 +1695,7 @@ export function renderDemoPage() {
         state.pendingAssistantReason = null;
         clearActiveResponse(event.type);
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, event.type);
+        maybeDispatchQueuedAssistantResponse(event.type);
         return;
       }
 
@@ -1453,8 +1718,11 @@ export function renderDemoPage() {
           return;
         }
 
-        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId) {
+        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId || state.cancelInFlight) {
           sendResponseCancel('barge_in_user_transcript');
+          queueAssistantResponse('after_user_transcript', 'barge_in_user_transcript');
+        } else {
+          requestAssistantResponse('after_user_transcript');
         }
 
         state.lastAcceptedUserTranscriptNormalized = acceptance.normalized;
@@ -1515,6 +1783,7 @@ export function renderDemoPage() {
         state.pendingAssistantReason = null;
         clearActiveResponse('response_done');
         setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'response_done');
+        maybeDispatchQueuedAssistantResponse('response_done');
         if (event.response && Array.isArray(event.response.output)) {
           for (const outputItem of event.response.output) {
             const lines = collectAssistantTextFromContent(outputItem.content);
@@ -1535,22 +1804,22 @@ export function renderDemoPage() {
     }
 
     function sendRealtimeSessionUpdate() {
-      if (!state.dc || state.dc.readyState !== 'open') {
+      if (!state.controlChannel || state.controlChannel.readyState !== 'open') {
         return false;
       }
 
       try {
-        state.dc.send(
+        state.controlChannel.send(
           JSON.stringify({
             type: 'session.update',
             session: {
-              type: 'realtime',
-              audio: {
-                input: {
-                  turn_detection: { type: 'server_vad' },
-                  transcription: { model: 'gpt-4o-mini-transcribe' }
+                type: 'realtime',
+                audio: {
+                  input: {
+                    turn_detection: { type: 'server_vad', create_response: false },
+                    transcription: { model: 'gpt-4o-mini-transcribe' }
+                  }
                 }
-              }
             }
           })
         );
@@ -1558,6 +1827,7 @@ export function renderDemoPage() {
           'session.update.sent',
           {
             turn_detection: 'server_vad',
+            create_response: false,
             transcription_model: 'gpt-4o-mini-transcribe'
           },
           { category: 'realtime' }
@@ -1573,10 +1843,146 @@ export function renderDemoPage() {
       }
     }
 
-    async function openRealtimeConnection(clientSecret, scenario) {
+    function stopLocalSpeechRecognition() {
+      if (!state.speechRecognizer) {
+        return;
+      }
+      try {
+        state.speechRecognizer.onresult = null;
+        state.speechRecognizer.onerror = null;
+        state.speechRecognizer.onend = null;
+        state.speechRecognizer.stop();
+      } catch {}
+      state.speechRecognizer = null;
+    }
+
+    function startLocalSpeechRecognitionForLivekit() {
+      stopLocalSpeechRecognition();
+
+      const SpeechRecognitionCtor =
+        (typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
+      if (!SpeechRecognitionCtor) {
+        pushDebugEvent('livekit.local_stt_unavailable', null, { category: 'realtime' });
+        return;
+      }
+
+      const recognizer = new SpeechRecognitionCtor();
+      recognizer.continuous = true;
+      recognizer.interimResults = false;
+      recognizer.maxAlternatives = 1;
+      recognizer.lang = 'en-IN';
+
+      recognizer.onresult = (event) => {
+        if (!event || !event.results) {
+          return;
+        }
+        for (let index = event.resultIndex; index < event.results.length; index += 1) {
+          const result = event.results[index];
+          if (!result || !result.isFinal || !result[0]) {
+            continue;
+          }
+          const transcript = String(result[0].transcript || '').trim();
+          if (!transcript) {
+            continue;
+          }
+
+          const acceptance = shouldAcceptUserTranscript(transcript);
+          if (!acceptance.accepted) {
+            pushDebugEvent(
+              'user.turn_rejected',
+              {
+                reason: acceptance.reason,
+                transcript_preview: transcript.slice(0, 120),
+                provider: 'livekit_local_stt'
+              },
+              { category: 'turns', level: 'warn' }
+            );
+            continue;
+          }
+
+          if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId || state.cancelInFlight) {
+            sendResponseCancel('barge_in_user_transcript_local_stt');
+            queueAssistantResponse('after_user_transcript', 'local_stt_barge_in');
+          } else {
+            requestAssistantResponse('after_user_transcript');
+          }
+
+          state.lastAcceptedUserTranscriptNormalized = acceptance.normalized;
+          state.lastAcceptedUserTranscriptAtMs = Date.now();
+          addTurn('user', transcript);
+          setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'user_transcript_completed_local_stt');
+          pushDebugEvent(
+            'user.turn_accepted',
+            { transcript_preview: transcript.slice(0, 120), provider: 'livekit_local_stt' },
+            { category: 'turns' }
+          );
+        }
+      };
+
+      recognizer.onerror = (event) => {
+        pushDebugEvent(
+          'livekit.local_stt_error',
+          { error: String(event?.error || event?.message || 'unknown') },
+          { category: 'realtime', level: 'warn' }
+        );
+      };
+
+      recognizer.onend = () => {
+        if (state.phase === PHASES.LIVE && state.callModelProvider === 'livekit') {
+          try {
+            recognizer.start();
+          } catch {}
+        }
+      };
+
+      try {
+        recognizer.start();
+        state.speechRecognizer = recognizer;
+        pushDebugEvent('livekit.local_stt_started', null, { category: 'realtime' });
+      } catch (error) {
+        pushDebugEvent(
+          'livekit.local_stt_start_failed',
+          { message: String(error?.message || error) },
+          { category: 'realtime', level: 'warn' }
+        );
+      }
+    }
+
+    function createLivekitControlChannel(room) {
+      return {
+        readyState: 'open',
+        send(payload) {
+          const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+          const encoded = new TextEncoder().encode(serialized);
+          Promise.resolve(
+            room.localParticipant.publishData(encoded, {
+              reliable: true,
+              topic: 'agent-control'
+            })
+          ).catch((error) => {
+            pushDebugEvent(
+              'livekit.control_publish_failed',
+              { message: String(error?.message || error) },
+              { category: 'realtime', level: 'error' }
+            );
+          });
+        },
+        close() {}
+      };
+    }
+
+    async function openOpenAiConnection(clientSecret, scenario) {
+      if (!clientSecret) {
+        throw new Error('OpenAI client secret missing');
+      }
       pushDebugEvent(
         'realtime.connect.start',
-        { scenario_id: scenario?.id || null, scenario_label: scenario?.label || null },
+        {
+          provider: 'openai',
+          scenario_id: scenario?.id || null,
+          scenario_label: scenario?.label || null,
+          model_id: state.callModelId || null
+        },
         { category: 'lifecycle' }
       );
 
@@ -1605,6 +2011,7 @@ export function renderDemoPage() {
 
       const dc = pc.createDataChannel('oai-events');
       state.dc = dc;
+      state.controlChannel = dc;
 
       dc.addEventListener('open', () => {
         pushDebugEvent('data_channel.open', { label: 'oai-events' }, { category: 'realtime' });
@@ -1672,11 +2079,201 @@ export function renderDemoPage() {
       pushDebugEvent('realtime.connect.success', null, { category: 'lifecycle' });
     }
 
+    async function openLivekitConnection(connectionPayload, scenario) {
+      if (!connectionPayload?.url || !connectionPayload?.token) {
+        throw new Error('LiveKit session payload missing url/token');
+      }
+
+      pushDebugEvent(
+        'livekit.connect.start',
+        {
+          scenario_id: scenario?.id || null,
+          scenario_label: scenario?.label || null,
+          room_name: connectionPayload.room_name || null,
+          model_id: state.callModelId || null
+        },
+        { category: 'lifecycle' }
+      );
+
+      const livekitModule = await import('https://cdn.jsdelivr.net/npm/livekit-client@2.15.2/+esm');
+      const Room = livekitModule.Room;
+      const RoomEvent = livekitModule.RoomEvent;
+      if (!Room || !RoomEvent) {
+        throw new Error('LiveKit client module failed to load');
+      }
+
+      const micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+      pushDebugEvent('livekit.connect.mic_granted', null, { category: 'lifecycle' });
+
+      const room = new Room({
+        adaptiveStream: true,
+        dynacast: true
+      });
+
+      state.livekitRoom = room;
+      state.micStream = micStream;
+      state.pc = null;
+      state.dc = null;
+
+      room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+        if (!track || track.kind !== 'audio') {
+          return;
+        }
+        markLivekitAgentReady('track_subscribed', {
+          participant: participant?.identity || null,
+          track_source: publication?.source || null
+        });
+        try {
+          const mediaStream = new MediaStream([track.mediaStreamTrack]);
+          remoteAudioEl.srcObject = mediaStream;
+          if (typeof remoteAudioEl.play === 'function') {
+            remoteAudioEl.play().catch(() => {});
+          }
+          pushDebugEvent(
+            'remote_audio.track_received',
+            {
+              provider: 'livekit',
+              participant: participant?.identity || null,
+              track_source: publication?.source || null
+            },
+            { category: 'realtime' }
+          );
+        } catch (error) {
+          pushDebugEvent(
+            'remote_audio.track_failed',
+            { message: String(error?.message || error) },
+            { category: 'realtime', level: 'error' }
+          );
+        }
+      });
+
+      room.on(RoomEvent.ParticipantConnected, (participant) => {
+        const participantIdentity = participant?.identity || null;
+        const localIdentity = room.localParticipant?.identity || null;
+        const isRemote = participantIdentity && participantIdentity !== localIdentity;
+        pushDebugEvent(
+          'livekit.participant_connected',
+          {
+            participant: participantIdentity,
+            is_remote: Boolean(isRemote)
+          },
+          { category: 'realtime' }
+        );
+        if (isRemote) {
+          markLivekitAgentReady('participant_connected', { participant: participantIdentity });
+        }
+      });
+
+      room.on(RoomEvent.ConnectionStateChanged, (connectionState) => {
+        pushDebugEvent(
+          'peer.connection_state',
+          { provider: 'livekit', connection_state: connectionState },
+          { category: 'realtime', level: connectionState === 'failed' ? 'error' : 'info' }
+        );
+        if (connectionState === 'disconnected' || connectionState === 'failed') {
+          setStatus('Connection ' + connectionState, false);
+        }
+      });
+
+      room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+        if (topic && topic !== 'agent-events') {
+          return;
+        }
+        let text = '';
+        try {
+          text = new TextDecoder().decode(payload);
+        } catch {
+          text = '';
+        }
+        if (!text) {
+          return;
+        }
+        const parsed = parseRealtimeEvent(text);
+        if (!parsed || !parsed.type) {
+          return;
+        }
+        parsed._provider = 'livekit';
+        parsed._from = participant?.identity || null;
+        parsed._topic = topic || 'agent-events';
+        consumeRealtimeEvent(parsed);
+      });
+
+      room.on(RoomEvent.Disconnected, () => {
+        pushDebugEvent('livekit.disconnected', null, { category: 'realtime' });
+        setTurnState(TURN_STATES.CALL_ENDED, 'livekit_disconnected');
+      });
+
+      await room.connect(connectionPayload.url, connectionPayload.token);
+
+      const localAudioTrack = micStream.getAudioTracks()[0];
+      if (!localAudioTrack) {
+        throw new Error('Microphone track unavailable');
+      }
+      await room.localParticipant.publishTrack(localAudioTrack);
+
+      state.controlChannel = createLivekitControlChannel(room);
+      startLocalSpeechRecognitionForLivekit();
+      sendRealtimeSessionUpdate();
+      pushDebugEvent(
+        'livekit.connect.success',
+        {
+          room_name: connectionPayload.room_name || null,
+          participant_identity: connectionPayload.participant_identity || null,
+          dispatch_status: connectionPayload.dispatch_status || null,
+          dispatch_id: connectionPayload.dispatch_id || null
+        },
+        { category: 'lifecycle' }
+      );
+
+      addTurn('system', 'LiveKit channel connected for ' + scenario.label + '.');
+      scheduleLivekitAgentReadyTimeout(connectionPayload.agent_ready_timeout_ms, connectionPayload.room_name || null);
+      if (!state.initialGreetingSent) {
+        state.initialGreetingSent = true;
+        setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'livekit_connected');
+        requestAssistantResponse('initial_greeting');
+      }
+    }
+
+    async function openSelectedConnection(sessionPayload, scenario) {
+      const connectionType = sessionPayload?.connection?.type || null;
+      if (connectionType === 'openai_webrtc') {
+        return openOpenAiConnection(
+          sessionPayload.connection.payload?.client_secret || sessionPayload.client_secret,
+          scenario
+        );
+      }
+      if (connectionType === 'livekit_webrtc') {
+        return openLivekitConnection(sessionPayload.connection.payload, scenario);
+      }
+      if (sessionPayload?.client_secret) {
+        return openOpenAiConnection(sessionPayload.client_secret, scenario);
+      }
+      throw new Error('Unknown connection type from session API');
+    }
+
     async function cleanupRealtime() {
       pushDebugEvent('realtime.cleanup.start', null, { category: 'lifecycle' });
+      clearLivekitAgentReadyTimer(true);
+      stopLocalSpeechRecognition();
+      if (state.controlChannel && state.controlChannel !== state.dc) {
+        try {
+          state.controlChannel.close();
+        } catch {}
+      }
       if (state.dc) {
         try {
           state.dc.close();
+        } catch {}
+      }
+      if (state.livekitRoom) {
+        try {
+          await state.livekitRoom.disconnect();
         } catch {}
       }
       if (state.pc) {
@@ -1695,8 +2292,10 @@ export function renderDemoPage() {
         }
       }
       state.dc = null;
+      state.controlChannel = null;
       state.pc = null;
       state.micStream = null;
+      state.livekitRoom = null;
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
       state.responseSeq = 0;
@@ -1708,6 +2307,9 @@ export function renderDemoPage() {
       state.lastAssistantTranscriptAtMs = 0;
       state.lastAcceptedUserTranscriptNormalized = '';
       state.lastAcceptedUserTranscriptAtMs = 0;
+      state.queuedAssistantResponseReason = null;
+      state.livekitAgentReadyReceived = false;
+      state.livekitExpectedRoomName = null;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'cleanup');
       remoteAudioEl.onplaying = null;
@@ -1744,34 +2346,61 @@ export function renderDemoPage() {
         pushDebugEvent('call.start_blocked_no_scenario', null, { category: 'lifecycle', level: 'error' });
         return;
       }
+      const model = activeModel();
+      if (!model || !model.available) {
+        setStatus('Choose an available model first', false);
+        pushDebugEvent('call.start_blocked_no_model', null, { category: 'lifecycle', level: 'error' });
+        return;
+      }
 
       state.selectedLogCallId = null;
       state.pendingFinalization = null;
       state.transcriptTurns = [];
       state.lastTurnKey = null;
+      state.callId = null;
+      state.callScenarioId = null;
+      state.callAgentMode = null;
+      state.callModelId = null;
+      state.callModelProvider = null;
+      state.callRuntimeTransport = null;
+      state.startedAt = null;
       state.initialGreetingSent = false;
       state.pendingAssistantReason = null;
       state.assistantTurnSeq = 0;
+      state.responseSeq = 0;
+      state.activeResponseId = null;
+      state.activeResponseStartedAtMs = null;
+      state.cancelInFlight = false;
+      state.lastCancelAtMs = 0;
+      state.lastAssistantTranscriptNormalized = '';
+      state.lastAssistantTranscriptAtMs = 0;
+      state.lastAcceptedUserTranscriptNormalized = '';
+      state.lastAcceptedUserTranscriptAtMs = 0;
+      state.queuedAssistantResponseReason = null;
+      clearLivekitAgentReadyTimer(true);
+      state.livekitAgentReadyReceived = false;
+      state.livekitExpectedRoomName = null;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'call_start_requested');
       renderStructuredExtraction(null);
       renderTranscript();
       pushDebugEvent(
         'call.start_requested',
-        { scenario_id: scenario.id, agent_mode: scenario.agent_mode },
+        { scenario_id: scenario.id, agent_mode: scenario.agent_mode, model_id: model.id },
         { category: 'lifecycle' }
       );
 
       setPhase(PHASES.STARTING);
-      setStatus('Creating realtime session...', false);
+      setStatus('Creating voice session...', false);
 
       try {
-        const res = await fetch('/api/realtime/session', {
+        const res = await fetch('/api/voice/session', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             scenario_id: scenario.id,
-            agent_mode: scenario.agent_mode
+            agent_mode: scenario.agent_mode,
+            model_id: model.id
           })
         });
         pushDebugEvent('session.create.response', { ok: res.ok, status: res.status }, { category: 'lifecycle' });
@@ -1782,26 +2411,31 @@ export function renderDemoPage() {
         }
 
         const payload = await res.json();
-        if (!payload.client_secret || !payload.call_id) {
-          throw new Error('Realtime session payload missing client_secret/call_id');
+        if (!payload.call_id || !payload.connection?.type) {
+          throw new Error('Voice session payload missing call_id/connection');
         }
 
         state.callId = payload.call_id;
         state.callScenarioId = scenario.id;
         state.callAgentMode = scenario.agent_mode;
+        state.callModelId = payload.model_id || model.id;
+        state.callModelProvider = payload.model_provider || model.provider || null;
+        state.callRuntimeTransport = payload.runtime_transport || model.runtime_transport || null;
         state.startedAt = new Date().toISOString();
         pushDebugEvent(
           'session.create.success',
           {
             call_id: state.callId,
             scenario_id: state.callScenarioId,
-            agent_mode: state.callAgentMode
+            agent_mode: state.callAgentMode,
+            model_id: state.callModelId,
+            connection_type: payload.connection.type
           },
           { category: 'lifecycle', callId: state.callId }
         );
 
         setStatus('Connecting audio...', false);
-        await openRealtimeConnection(payload.client_secret, scenario);
+        await openSelectedConnection(payload, scenario);
 
         setPhase(PHASES.LIVE);
         setStatus('Live call in progress (human is customer)', true);
@@ -1816,18 +2450,21 @@ export function renderDemoPage() {
         state.callId = null;
         state.callScenarioId = null;
         state.callAgentMode = null;
+        state.callModelId = null;
+        state.callModelProvider = null;
+        state.callRuntimeTransport = null;
         state.startedAt = null;
         setPhase(PHASES.IDLE);
         setStatus(error.message || 'Unable to start call', false);
       }
     }
 
-    async function stopDemoCall() {
+    async function stopDemoCall(reason = 'user_stop', finalStatusText = 'Call stopped. Click New Call to save and reset.') {
       if (state.phase !== PHASES.LIVE) {
         return;
       }
 
-      pushDebugEvent('call.stop_requested', { call_id: state.callId }, { category: 'lifecycle' });
+      pushDebugEvent('call.stop_requested', { call_id: state.callId, reason }, { category: 'lifecycle' });
       if (!state.callId) {
         await cleanupRealtime();
         clearForNextCall();
@@ -1840,6 +2477,9 @@ export function renderDemoPage() {
         callId: state.callId,
         scenarioId: state.callScenarioId,
         agentMode: state.callAgentMode,
+        modelId: state.callModelId,
+        modelProvider: state.callModelProvider,
+        runtimeTransport: state.callRuntimeTransport,
         startedAt: state.startedAt,
         stoppedAt: new Date().toISOString(),
         transcriptTurns: state.transcriptTurns.slice()
@@ -1853,11 +2493,18 @@ export function renderDemoPage() {
       state.callId = null;
       state.callScenarioId = null;
       state.callAgentMode = null;
+      state.callModelId = null;
+      state.callModelProvider = null;
+      state.callRuntimeTransport = null;
       state.startedAt = null;
 
       setPhase(PHASES.STOPPED_UNSAVED);
-      setStatus('Call stopped. Click New Call to save and reset.', false);
-      pushDebugEvent('call.stopped_unsaved', { call_id: finalizeSnapshot.callId }, { category: 'lifecycle' });
+      setStatus(finalStatusText, false);
+      pushDebugEvent(
+        'call.stopped_unsaved',
+        { call_id: finalizeSnapshot.callId, reason },
+        { category: 'lifecycle' }
+      );
     }
 
     async function saveAndResetForNewCall() {
@@ -1887,6 +2534,7 @@ export function renderDemoPage() {
         {
           call_id: pending.callId,
           scenario_id: pending.scenarioId,
+          model_id: pending.modelId || null,
           transcript_turn_count: pending.transcriptTurns.length
         },
         { category: 'lifecycle', callId: pending.callId }
@@ -1899,6 +2547,9 @@ export function renderDemoPage() {
           body: JSON.stringify({
             scenario_id: pending.scenarioId,
             agent_mode: pending.agentMode,
+            model_id: pending.modelId,
+            model_provider: pending.modelProvider,
+            runtime_transport: pending.runtimeTransport,
             started_at: pending.startedAt,
             ended_at: pending.stoppedAt || new Date().toISOString(),
             transcript_turns: pending.transcriptTurns
@@ -1933,6 +2584,21 @@ export function renderDemoPage() {
 
     startBtn.addEventListener('click', () => {
       startDemoCall();
+    });
+
+    modelSelectEl.addEventListener('change', () => {
+      if (isScenarioLocked()) {
+        return;
+      }
+      const nextValue = String(modelSelectEl.value || '').trim();
+      if (!nextValue) {
+        return;
+      }
+      state.selectedModelId = nextValue;
+      renderModels();
+      renderScenarios();
+      renderControls();
+      pushDebugEvent('model.selected', { model_id: state.selectedModelId }, { category: 'lifecycle' });
     });
 
     stopBtn.addEventListener('click', () => {
@@ -1973,12 +2639,13 @@ export function renderDemoPage() {
 
     async function init() {
       setPhase(PHASES.STARTING);
-      setStatus('Loading scenarios...', false);
+      setStatus('Loading models and scenarios...', false);
       renderTranscript();
       renderStructuredExtraction(null);
       renderDebugEvents();
       pushDebugEvent('app.init.start', null, { category: 'lifecycle' });
       try {
+        await loadModels();
         await loadScenarios();
         await refreshLogs();
         setPhase(PHASES.IDLE);

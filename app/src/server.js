@@ -4,6 +4,8 @@ import formBody from '@fastify/formbody';
 import websocketPlugin from '@fastify/websocket';
 
 import { config } from './config.js';
+import { createLivekitAccessToken, createLivekitServerApiToken } from './livekit-token.js';
+import { getVoiceModelById, listVoiceModels, VOICE_MODEL_IDS } from './models.js';
 import { ensureAdminAuth } from './auth.js';
 import { renderAdminPage } from './admin-page.js';
 import { renderDemoPage } from './demo-page.js';
@@ -91,6 +93,460 @@ function parseClientSecretPayload(payload) {
     clientSecret,
     expiresAt,
     session: payload?.session || null
+  };
+}
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function configuredVoiceModels() {
+  return listVoiceModels().filter((model) => {
+    if (model.id === VOICE_MODEL_IDS.LIVEKIT_SARVAM_BULBUL_V3) {
+      return config.enableLivekitModel;
+    }
+    return true;
+  });
+}
+
+function resolveDefaultModelId(models) {
+  if (!Array.isArray(models) || !models.length) {
+    return null;
+  }
+  const configuredDefault = String(config.demoModelDefaultId || '').trim();
+  if (configuredDefault && models.some((model) => model.id === configuredDefault)) {
+    return configuredDefault;
+  }
+  if (models.some((model) => model.id === VOICE_MODEL_IDS.OPENAI_REALTIME_MINI)) {
+    return VOICE_MODEL_IDS.OPENAI_REALTIME_MINI;
+  }
+  return models[0].id;
+}
+
+function modelAvailability(model) {
+  if (!model) {
+    return { available: false, reason: 'Unknown model' };
+  }
+
+  if (model.id === VOICE_MODEL_IDS.OPENAI_REALTIME_MINI) {
+    if (!config.openaiConfigured) {
+      return { available: false, reason: 'OPENAI_API_KEY is missing or placeholder' };
+    }
+    return { available: true, reason: null };
+  }
+
+  if (model.id === VOICE_MODEL_IDS.LIVEKIT_SARVAM_BULBUL_V3) {
+    if (!config.enableLivekitModel) {
+      return { available: false, reason: 'LiveKit model option is disabled by config' };
+    }
+    if (!config.livekitConfigured) {
+      return { available: false, reason: 'LIVEKIT_URL/LIVEKIT_API_KEY/LIVEKIT_API_SECRET are missing' };
+    }
+    if (String(config.sarvamTtsModel).trim() !== 'bulbul:v3') {
+      return { available: false, reason: 'SARVAM_TTS_MODEL must be bulbul:v3 for this runtime' };
+    }
+    return { available: true, reason: null };
+  }
+
+  return { available: false, reason: 'Unsupported model_id' };
+}
+
+function buildModelListResponse() {
+  const models = configuredVoiceModels();
+  const defaultModelId = resolveDefaultModelId(models);
+  return models.map((model) => {
+    const availability = modelAvailability(model);
+    return {
+      id: model.id,
+      label: model.label,
+      provider: model.provider,
+      runtime_transport: model.runtime_transport,
+      connection_type: model.connection_type,
+      is_default: model.id === defaultModelId,
+      available: availability.available,
+      unavailable_reason: availability.reason
+    };
+  });
+}
+
+function resolveLanguageMode(requestedLanguage, agentConfig) {
+  const requested = String(requestedLanguage || '').trim().toLowerCase();
+  if (requested === 'en' || requested === 'hinglish') {
+    return requested;
+  }
+  return agentConfig.language_mode;
+}
+
+function parseScenarioRequest(body) {
+  const scenarioId = String(body?.scenario_id || '').trim();
+  const scenario = getScenarioById(scenarioId);
+  if (!scenario) {
+    throw new HttpError(400, 'Invalid scenario_id');
+  }
+  if (body?.agent_mode && String(body.agent_mode) !== scenario.agent_mode) {
+    throw new HttpError(400, 'agent_mode must match selected scenario');
+  }
+  return { scenarioId, scenario };
+}
+
+function parseRequestedModelId(body, availableModels, forcedModelId = null) {
+  const modelIdRaw = forcedModelId || body?.model_id || '';
+  const modelId = String(modelIdRaw || '').trim();
+  const defaultModelId = resolveDefaultModelId(availableModels);
+  const resolvedModelId = modelId || defaultModelId;
+  if (!resolvedModelId) {
+    throw new HttpError(500, 'No voice models are configured');
+  }
+  const model = getVoiceModelById(resolvedModelId);
+  const isAllowed = availableModels.some((item) => item.id === resolvedModelId);
+  if (!model || !isAllowed) {
+    throw new HttpError(400, 'Invalid model_id');
+  }
+  const availability = modelAvailability(model);
+  if (!availability.available) {
+    throw new HttpError(500, availability.reason || 'Selected model is not available');
+  }
+  return model;
+}
+
+async function createOpenAiConnection({ instructions }) {
+  const tokenResponse = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.openaiApiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      expires_after: {
+        anchor: 'created_at',
+        seconds: 900
+      },
+      session: {
+        type: 'realtime',
+        model: config.openaiRealtimeModel,
+        instructions,
+        audio: {
+          input: {
+            turn_detection: { type: 'server_vad', create_response: false },
+            transcription: { model: 'gpt-4o-mini-transcribe' }
+          },
+          output: {
+            voice: config.openaiVoice
+          }
+        }
+      }
+    })
+  });
+
+  if (!tokenResponse.ok) {
+    const errorText = await tokenResponse.text();
+    throw new HttpError(502, `Failed to create realtime client secret: ${errorText.slice(0, 220)}`);
+  }
+
+  const openaiPayload = await tokenResponse.json();
+  const parsedSecret = parseClientSecretPayload(openaiPayload);
+  if (!parsedSecret.clientSecret) {
+    throw new HttpError(502, 'OpenAI did not return client secret');
+  }
+
+  return {
+    type: 'openai_webrtc',
+    payload: {
+      client_secret: parsedSecret.clientSecret,
+      expires_at: parsedSecret.expiresAt,
+      session: parsedSecret.session
+    }
+  };
+}
+
+function createLivekitConnection({
+  callId,
+  scenario,
+  languageMode,
+  instructions,
+  model
+}) {
+  const roomName = `kallio-demo-${scenario.id}-${callId.slice(0, 8)}`;
+  const participantIdentity = `web-${callId.slice(0, 12)}`;
+  const ttlSeconds = config.livekitTokenTtlSeconds;
+  const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const metadata = JSON.stringify({
+    source: 'browser_demo',
+    call_id: callId,
+    scenario_id: scenario.id,
+    scenario_label: scenario.label,
+    agent_mode: scenario.agent_mode,
+    call_direction: scenario.direction,
+    language_mode: languageMode,
+    model_id: model.id,
+    model_provider: model.provider,
+    runtime_transport: model.runtime_transport,
+    llm: {
+      provider: 'openai',
+      model: config.openaiRealtimeModel
+    },
+    tts: {
+      provider: 'sarvam',
+      model: config.sarvamTtsModel,
+      speaker: config.sarvamSpeaker,
+      target_language_code: config.sarvamTargetLanguageCode
+    },
+    instructions
+  });
+
+  const token = createLivekitAccessToken({
+    apiKey: config.livekitApiKey,
+    apiSecret: config.livekitApiSecret,
+    identity: participantIdentity,
+    name: 'Kallio Browser Demo',
+    metadata,
+    roomName,
+    ttlSeconds
+  });
+
+  return {
+    roomName,
+    metadata,
+    connection: {
+      type: 'livekit_webrtc',
+      payload: {
+        url: config.livekitUrl,
+        token,
+        room_name: roomName,
+        participant_identity: participantIdentity,
+        expires_at: expiresAt,
+        dispatch_status: 'requested',
+        agent_ready_timeout_ms: config.livekitAgentReadyTimeoutMs
+      }
+    }
+  };
+}
+
+function normalizeLivekitHttpBaseUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) {
+    return '';
+  }
+  const withoutTrailingSlash = raw.replace(/\/+$/g, '');
+  if (withoutTrailingSlash.startsWith('wss://')) {
+    return `https://${withoutTrailingSlash.slice('wss://'.length)}`;
+  }
+  if (withoutTrailingSlash.startsWith('ws://')) {
+    return `http://${withoutTrailingSlash.slice('ws://'.length)}`;
+  }
+  return withoutTrailingSlash;
+}
+
+function resolveLivekitDispatchUrl() {
+  const configured = normalizeLivekitHttpBaseUrl(config.livekitAgentDispatchUrl || config.livekitUrl);
+  if (!configured) {
+    return '';
+  }
+  if (configured.includes('/twirp/livekit.AgentDispatchService/CreateDispatch')) {
+    return configured;
+  }
+  return `${configured}/twirp/livekit.AgentDispatchService/CreateDispatch`;
+}
+
+function buildDispatchPayloadCandidates(roomName, metadata) {
+  const agentName = String(config.livekitAgentName || '').trim();
+  const base = {
+    metadata
+  };
+  const withAgentName = agentName ? { ...base, agentName } : base;
+  const withAgentNameSnake = agentName ? { ...base, agent_name: agentName } : base;
+  return [
+    { room: roomName, ...withAgentName },
+    { roomName: roomName, ...withAgentName },
+    { room_name: roomName, ...withAgentNameSnake }
+  ];
+}
+
+async function dispatchLivekitAgent({
+  roomName,
+  metadata,
+  callId,
+  scenarioId,
+  modelId,
+  logger
+}) {
+  const dispatchUrl = resolveLivekitDispatchUrl();
+  if (!dispatchUrl) {
+    throw new HttpError(500, 'LIVEKIT_URL/LIVEKIT_AGENT_DISPATCH_URL missing for agent dispatch');
+  }
+
+  const accessToken = createLivekitServerApiToken({
+    apiKey: config.livekitApiKey,
+    apiSecret: config.livekitApiSecret,
+    roomName,
+    ttlSeconds: config.livekitAgentDispatchTokenTtlSeconds
+  });
+
+  const payloadCandidates = buildDispatchPayloadCandidates(roomName, metadata);
+  const failures = [];
+
+  logger.info(
+    {
+      call_id: callId,
+      scenario_id: scenarioId,
+      model_id: modelId,
+      room_name: roomName,
+      dispatch_url: dispatchUrl
+    },
+    'LiveKit agent dispatch started'
+  );
+
+  for (let index = 0; index < payloadCandidates.length; index += 1) {
+    const payload = payloadCandidates[index];
+    let response;
+    let text = '';
+    try {
+      response = await fetch(dispatchUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+      text = await response.text();
+    } catch (error) {
+      failures.push(`attempt_${index + 1}:network_error:${String(error?.message || error)}`);
+      continue;
+    }
+
+    if (!response.ok) {
+      const bodyPreview = text.slice(0, 220);
+      failures.push(`attempt_${index + 1}:http_${response.status}:${bodyPreview}`);
+      continue;
+    }
+
+    let dispatchId = null;
+    let agentName = null;
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        dispatchId = parsed?.dispatch?.id || parsed?.dispatchId || parsed?.id || null;
+        agentName = parsed?.dispatch?.agentName || parsed?.agentName || null;
+      } catch {}
+    }
+
+    logger.info(
+      {
+        call_id: callId,
+        scenario_id: scenarioId,
+        model_id: modelId,
+        room_name: roomName,
+        dispatch_attempt: index + 1,
+        dispatch_id: dispatchId,
+        agent_name: agentName
+      },
+      'LiveKit agent dispatch completed'
+    );
+
+    return {
+      status: 'ok',
+      dispatch_id: dispatchId,
+      agent_name: agentName
+    };
+  }
+
+  logger.error(
+    {
+      call_id: callId,
+      scenario_id: scenarioId,
+      model_id: modelId,
+      room_name: roomName,
+      failures
+    },
+    'LiveKit agent dispatch failed'
+  );
+
+  throw new HttpError(502, `LiveKit agent dispatch failed: ${failures.slice(0, 2).join(' | ')}`.slice(0, 280));
+}
+
+async function createBrowserVoiceSession(body, logger, forcedModelId = null) {
+  const { scenarioId, scenario } = parseScenarioRequest(body);
+  const availableModels = configuredVoiceModels();
+  const selectedModel = parseRequestedModelId(body, availableModels, forcedModelId);
+  const agentConfig = await loadAgentConfigSafe(logger);
+  const languageMode = resolveLanguageMode(body?.language_mode, agentConfig);
+  const effectiveConfig = { ...agentConfig, language_mode: languageMode };
+  const knowledgeBrief = buildKnowledgeBrief(scenarioId);
+  const instructions = buildDemoSystemPrompt({
+    agentConfig: effectiveConfig,
+    scenario,
+    knowledgeBrief
+  });
+  const callId = randomUUID();
+
+  let connection;
+  if (selectedModel.id === VOICE_MODEL_IDS.OPENAI_REALTIME_MINI) {
+    connection = await createOpenAiConnection({ instructions });
+  } else if (selectedModel.id === VOICE_MODEL_IDS.LIVEKIT_SARVAM_BULBUL_V3) {
+    const livekitConnection = createLivekitConnection({
+      callId,
+      scenario,
+      languageMode,
+      instructions,
+      model: selectedModel
+    });
+    const dispatchResult = await dispatchLivekitAgent({
+      roomName: livekitConnection.roomName,
+      metadata: livekitConnection.metadata,
+      callId,
+      scenarioId: scenario.id,
+      modelId: selectedModel.id,
+      logger
+    });
+    livekitConnection.connection.payload.dispatch_status = dispatchResult.status;
+    livekitConnection.connection.payload.dispatch_id = dispatchResult.dispatch_id;
+    livekitConnection.connection.payload.agent_name = dispatchResult.agent_name;
+    connection = livekitConnection.connection;
+  } else {
+    throw new HttpError(400, 'Unsupported model_id');
+  }
+
+  try {
+    await createCallRecord({
+      exotelCallId: callId,
+      fromNumber: null,
+      startedAt: nowIso(),
+      source: 'browser',
+      agentMode: scenario.agent_mode,
+      scenarioId: scenario.id,
+      callDirection: scenario.direction,
+      languageMode,
+      modelId: selectedModel.id,
+      modelProvider: selectedModel.provider,
+      runtimeTransport: selectedModel.runtime_transport
+    });
+  } catch (error) {
+    logger.error(
+      {
+        err: error,
+        call_id: callId,
+        scenario_id: scenario.id,
+        agent_mode: scenario.agent_mode,
+        language_mode: languageMode,
+        model_id: selectedModel.id
+      },
+      'Unable to create browser call record'
+    );
+  }
+
+  return {
+    call_id: callId,
+    scenario_id: scenario.id,
+    agent_mode: scenario.agent_mode,
+    language_mode: languageMode,
+    model_id: selectedModel.id,
+    model_provider: selectedModel.provider,
+    runtime_transport: selectedModel.runtime_transport,
+    connection
   };
 }
 
@@ -282,9 +738,11 @@ fastify.get('/health', async () => {
     service: 'kallio-mvp',
     timestamp: nowIso(),
     openaiConfigured: config.openaiConfigured,
+    livekitConfigured: config.livekitConfigured,
     supabaseConfigured: config.supabaseConfigured,
     activeCalls: activeSockets.size,
-    demoScenarios: listDemoScenarios().length
+    demoScenarios: listDemoScenarios().length,
+    demoModels: configuredVoiceModels().length
   };
 });
 
@@ -392,169 +850,87 @@ fastify.get('/api/calls', async (request, reply) => {
   }
 });
 
+fastify.get('/api/models', async () => {
+  return buildModelListResponse();
+});
+
+fastify.post('/api/voice/session', async (request, reply) => {
+  const body = request.body || {};
+  fastify.log.info(
+    {
+      scenario_id: body?.scenario_id || null,
+      requested_agent_mode: body?.agent_mode || null,
+      requested_language_mode: body?.language_mode || null,
+      requested_model_id: body?.model_id || null
+    },
+    'Voice session request received'
+  );
+
+  try {
+    const payload = await createBrowserVoiceSession(body, fastify.log);
+    fastify.log.info(
+      {
+        call_id: payload.call_id,
+        scenario_id: payload.scenario_id,
+        agent_mode: payload.agent_mode,
+        language_mode: payload.language_mode,
+        model_id: payload.model_id,
+        model_provider: payload.model_provider,
+        runtime_transport: payload.runtime_transport,
+        dispatch_status: payload.connection?.payload?.dispatch_status || null,
+        dispatch_id: payload.connection?.payload?.dispatch_id || null
+      },
+      'Voice session created'
+    );
+    return payload;
+  } catch (error) {
+    const statusCode = error instanceof HttpError ? error.statusCode : 500;
+    const message = error instanceof HttpError ? error.message : 'Failed to create voice session';
+    fastify.log.error(
+      {
+        err: error,
+        scenario_id: body?.scenario_id || null,
+        requested_model_id: body?.model_id || null
+      },
+      'Voice session request failed'
+    );
+    reply.code(statusCode).send(message);
+  }
+});
+
 fastify.post('/api/realtime/session', async (request, reply) => {
   const body = request.body || {};
-  const scenarioId = String(body.scenario_id || '').trim();
-  const requestedLanguage = String(body.language_mode || '').trim().toLowerCase();
-  const scenario = getScenarioById(scenarioId);
-
   fastify.log.info(
     {
-      scenario_id: scenarioId || null,
-      requested_agent_mode: body.agent_mode ? String(body.agent_mode) : null,
-      requested_language_mode: requestedLanguage || null
+      scenario_id: body?.scenario_id || null,
+      requested_agent_mode: body?.agent_mode || null,
+      requested_language_mode: body?.language_mode || null
     },
-    'Realtime session request received'
+    'Realtime session compatibility request received'
   );
 
-  if (!scenario) {
-    reply.code(400).send('Invalid scenario_id');
-    return;
-  }
-
-  if (body.agent_mode && String(body.agent_mode) !== scenario.agent_mode) {
-    reply.code(400).send('agent_mode must match selected scenario');
-    return;
-  }
-
-  if (!config.openaiConfigured) {
-    reply.code(500).send('OPENAI_API_KEY is missing or placeholder');
-    return;
-  }
-
-  const agentConfig = await loadAgentConfigSafe(fastify.log);
-  const languageMode = requestedLanguage === 'en' || requestedLanguage === 'hinglish'
-    ? requestedLanguage
-    : agentConfig.language_mode;
-  const effectiveConfig = { ...agentConfig, language_mode: languageMode };
-  const knowledgeBrief = buildKnowledgeBrief(scenarioId);
-  const instructions = buildDemoSystemPrompt({
-    agentConfig: effectiveConfig,
-    scenario,
-    knowledgeBrief
-  });
-
-  let openaiPayload;
   try {
-    const tokenResponse = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.openaiApiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        expires_after: {
-          anchor: 'created_at',
-          seconds: 900
-        },
-        session: {
-          type: 'realtime',
-          model: config.openaiRealtimeModel,
-          instructions,
-          audio: {
-            input: {
-              turn_detection: { type: 'server_vad' },
-              transcription: { model: 'gpt-4o-mini-transcribe' }
-            },
-            output: {
-              voice: config.openaiVoice
-            }
-          }
-        }
-      })
-    });
-
-    if (!tokenResponse.ok) {
-      const errorText = await tokenResponse.text();
-      fastify.log.error(
-        {
-          scenario_id: scenario.id,
-          agent_mode: scenario.agent_mode,
-          language_mode: languageMode,
-          status: tokenResponse.status,
-          errorText
-        },
-        'OpenAI realtime client_secrets failed'
-      );
-      reply.code(502).send('Failed to create realtime client secret');
-      return;
+    const payload = await createBrowserVoiceSession(body, fastify.log, VOICE_MODEL_IDS.OPENAI_REALTIME_MINI);
+    if (payload.connection?.type !== 'openai_webrtc' || !payload.connection?.payload?.client_secret) {
+      throw new HttpError(502, 'OpenAI connection payload missing for compatibility route');
     }
-
-    openaiPayload = await tokenResponse.json();
+    return {
+      call_id: payload.call_id,
+      scenario_id: payload.scenario_id,
+      agent_mode: payload.agent_mode,
+      client_secret: payload.connection.payload.client_secret,
+      expires_at: payload.connection.payload.expires_at || null,
+      session: payload.connection.payload.session || null,
+      model_id: payload.model_id,
+      model_provider: payload.model_provider,
+      runtime_transport: payload.runtime_transport
+    };
   } catch (error) {
-    fastify.log.error(
-      {
-        err: error,
-        scenario_id: scenario.id,
-        agent_mode: scenario.agent_mode,
-        language_mode: languageMode
-      },
-      'OpenAI realtime client secret request failed'
-    );
-    reply.code(502).send('Failed to connect to OpenAI realtime API');
-    return;
+    const statusCode = error instanceof HttpError ? error.statusCode : 500;
+    const message = error instanceof HttpError ? error.message : 'Failed to create realtime session';
+    fastify.log.error({ err: error }, 'Realtime compatibility session failed');
+    reply.code(statusCode).send(message);
   }
-
-  const parsedSecret = parseClientSecretPayload(openaiPayload);
-  if (!parsedSecret.clientSecret) {
-    fastify.log.error(
-      {
-        scenario_id: scenario.id,
-        agent_mode: scenario.agent_mode,
-        language_mode: languageMode,
-        openaiPayload
-      },
-      'Realtime client secret missing in response'
-    );
-    reply.code(502).send('OpenAI did not return client secret');
-    return;
-  }
-
-  const callId = randomUUID();
-
-  try {
-    await createCallRecord({
-      exotelCallId: callId,
-      fromNumber: null,
-      startedAt: nowIso(),
-      source: 'browser',
-      agentMode: scenario.agent_mode,
-      scenarioId: scenario.id,
-      callDirection: scenario.direction,
-      languageMode
-    });
-  } catch (error) {
-    fastify.log.error(
-      {
-        err: error,
-        call_id: callId,
-        scenario_id: scenario.id,
-        agent_mode: scenario.agent_mode,
-        language_mode: languageMode
-      },
-      'Unable to create browser call record'
-    );
-  }
-
-  fastify.log.info(
-    {
-      call_id: callId,
-      scenario_id: scenario.id,
-      agent_mode: scenario.agent_mode,
-      language_mode: languageMode,
-      expires_at: parsedSecret.expiresAt || null
-    },
-    'Realtime session created'
-  );
-
-  return {
-    call_id: callId,
-    scenario_id: scenario.id,
-    agent_mode: scenario.agent_mode,
-    client_secret: parsedSecret.clientSecret,
-    expires_at: parsedSecret.expiresAt,
-    session: parsedSecret.session
-  };
 });
 
 fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
@@ -580,6 +956,13 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
   }
 
   const agentMode = String(body.agent_mode || persistedCall?.agent_mode || scenario.agent_mode);
+  const modelId = String(body.model_id || persistedCall?.model_id || VOICE_MODEL_IDS.OPENAI_REALTIME_MINI);
+  const modelProvider = String(
+    body.model_provider ||
+      persistedCall?.model_provider ||
+      (modelId === VOICE_MODEL_IDS.LIVEKIT_SARVAM_BULBUL_V3 ? 'livekit' : 'openai')
+  );
+  const runtimeTransport = String(body.runtime_transport || persistedCall?.runtime_transport || 'web_webrtc');
   const startedAt = body.started_at || persistedCall?.started_at || nowIso();
   const endedAt = body.ended_at || nowIso();
   const transcriptTurns = Array.isArray(body.transcript_turns) ? body.transcript_turns : [];
@@ -589,6 +972,7 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       call_id: callId,
       scenario_id: scenario.id,
       agent_mode: agentMode,
+      model_id: modelId,
       transcript_turn_count: transcriptTurns.length
     },
     'Finalize call request received'
@@ -603,7 +987,10 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
         source: 'browser',
         scenarioId: scenario.id,
         agentMode,
-        callDirection: scenario.direction
+        callDirection: scenario.direction,
+        modelId,
+        modelProvider,
+        runtimeTransport
       });
     } catch (error) {
       fastify.log.warn(
@@ -611,7 +998,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
           err: error,
           call_id: callId,
           scenario_id: scenario.id,
-          agent_mode: agentMode
+          agent_mode: agentMode,
+          model_id: modelId
         },
         'Unable to create fallback browser call record'
       );
@@ -649,7 +1037,10 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       budgetRange: structured.extraction.budget_range,
       preferredLocation: structured.extraction.preferred_location,
       timeline: structured.extraction.timeline,
-      nextAction: structured.extraction.next_action
+      nextAction: structured.extraction.next_action,
+      modelId,
+      modelProvider,
+      runtimeTransport
     });
   } catch (error) {
     fastify.log.error(
@@ -657,7 +1048,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
         err: error,
         call_id: callId,
         scenario_id: scenario.id,
-        agent_mode: agentMode
+        agent_mode: agentMode,
+        model_id: modelId
       },
       'Failed to finalize browser call'
     );
@@ -670,6 +1062,7 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       call_id: callId,
       scenario_id: scenario.id,
       agent_mode: agentMode,
+      model_id: modelId,
       outcome: structured.outcome
     },
     'Finalize call completed'

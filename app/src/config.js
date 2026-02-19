@@ -34,6 +34,21 @@ const cfg = {
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiRealtimeModel: process.env.OPENAI_REALTIME_MODEL || 'gpt-realtime-mini',
   openaiVoice: process.env.OPENAI_VOICE || 'alloy',
+  demoModelDefaultId: process.env.DEMO_MODEL_DEFAULT_ID || 'openai_realtime_mini',
+  enableLivekitModel: toBool(process.env.ENABLE_LIVEKIT_MODEL, true),
+
+  livekitUrl: process.env.LIVEKIT_URL || '',
+  livekitApiKey: process.env.LIVEKIT_API_KEY || '',
+  livekitApiSecret: process.env.LIVEKIT_API_SECRET || '',
+  livekitTokenTtlSeconds: toInt(process.env.LIVEKIT_TOKEN_TTL_SECONDS, 900),
+  livekitAgentName: process.env.LIVEKIT_AGENT_NAME || 'kallio_livekit_agent',
+  livekitAgentDispatchUrl: process.env.LIVEKIT_AGENT_DISPATCH_URL || '',
+  livekitAgentDispatchTokenTtlSeconds: toInt(process.env.LIVEKIT_AGENT_DISPATCH_TOKEN_TTL_SECONDS, 120),
+  livekitAgentReadyTimeoutMs: toInt(process.env.LIVEKIT_AGENT_READY_TIMEOUT_MS, 8_000),
+
+  sarvamTtsModel: process.env.SARVAM_TTS_MODEL || 'bulbul:v3',
+  sarvamSpeaker: process.env.SARVAM_SPEAKER || 'shubh',
+  sarvamTargetLanguageCode: process.env.SARVAM_TARGET_LANGUAGE_CODE || 'en-IN',
 
   exotelAudioCodec: process.env.EXOTEL_AUDIO_CODEC || 'mulaw',
   exotelSampleRate: toInt(process.env.EXOTEL_SAMPLE_RATE, 8000),
@@ -65,6 +80,9 @@ const cfg = {
 
 cfg.openaiConfigured = !isPlaceholder(cfg.openaiApiKey);
 cfg.supabaseConfigured = !isPlaceholder(cfg.supabaseUrl) && !isPlaceholder(cfg.supabaseServiceRoleKey);
+cfg.livekitConfigured =
+  !isPlaceholder(cfg.livekitUrl) && !isPlaceholder(cfg.livekitApiKey) && !isPlaceholder(cfg.livekitApiSecret);
+cfg.sarvamConfigured = !isPlaceholder(cfg.sarvamTtsModel) && !isPlaceholder(cfg.sarvamSpeaker);
 
 export const config = cfg;
 export { isPlaceholder };

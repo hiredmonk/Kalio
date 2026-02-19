@@ -1,0 +1,17 @@
+[Unit]
+Description=Kallio LiveKit Agent Worker
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Kallio/app
+EnvironmentFile=/home/ubuntu/Kallio/app/.env.local
+ExecStart=/usr/bin/python3 /home/ubuntu/Kallio/app/agent/livekit_worker.py start
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
