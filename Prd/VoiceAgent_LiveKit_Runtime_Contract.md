@@ -24,6 +24,10 @@ Define the browser and worker control/data contract for the `livekit_sarvam_bulb
 }
 ```
 
+Notes:
+- `session.update` is treated as capability/config handshake in LiveKit mode.
+- Worker remains source-of-truth for turn progression (`worker_turn_control = "worker"`).
+
 ### `response.create`
 ```json
 {
@@ -42,19 +46,34 @@ Define the browser and worker control/data contract for the `livekit_sarvam_bulb
 ## Worker -> Browser Events
 Required event families (OpenAI-compatible shape):
 - `session.updated`
+- `conversation.item.input_audio_transcription.completed`
 - `response.created`
 - `response.output_audio.done`
 - `response.done`
 - `response.cancelled`
 - `response.failed`
 - `error`
+- `agent.state_changed`
+- `user.state_changed`
 
 Notes:
 - Adapter stamps `_provider: "livekit_agent_adapter"` on all worker-emitted events.
 - Response events include a stable `response.id` when available.
+- `session.updated.session.worker_turn_control` is always `"worker"` for this runtime.
+- Browser local STT is optional fallback only (`browser_local_stt_enabled` in session payload).
 
 ## Failure Behavior
-- If browser connects to LiveKit and no agent signal arrives before timeout (`LIVEKIT_AGENT_READY_TIMEOUT_MS`, default `8000`), browser emits `livekit.agent_unavailable` and stops the call.
+- If browser connects to LiveKit and no agent signal arrives before timeout (`LIVEKIT_AGENT_READY_TIMEOUT_MS`, default `25000`), browser emits `livekit.agent_unavailable` and stops the call.
+- If worker detects invalid Sarvam voice config (for example `SARVAM_TTS_MODEL=bulbul:v3` with `SARVAM_SPEAKER=anushka`), worker emits:
+  ```json
+  {
+    "type": "error",
+    "error": {
+      "reason_code": "config_invalid_sarvam_voice"
+    }
+  }
+  ```
+  and browser stops the call with typed failure reason.
 - If worker receives `response.cancel` without an active response, worker emits:
   ```json
   { "type": "error", "error": { "message": "no active response found" } }

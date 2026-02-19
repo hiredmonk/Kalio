@@ -42,6 +42,11 @@ Use three independent validation layers:
    - Validates LiveKit plugin import, instantiation, and audio streaming events.
    - Confirms bridge compatibility, not just raw Sarvam API.
 
+For browser runtime behavior in this repo:
+- Use **worker-owned turn control** for LiveKit (`worker_turn_control = "worker"`).
+- Keep browser local STT disabled by default to avoid speaker-loop echo and duplicate `response.create` churn.
+- Emit worker-side transcription events (`conversation.item.input_audio_transcription.completed`) and map session speech lifecycle to `response.created`/`response.done`.
+
 This is implemented in `app/scripts/sarvam_livekit_smoke.py`.
 
 ## Required Env Contract

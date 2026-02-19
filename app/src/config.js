@@ -44,7 +44,9 @@ const cfg = {
   livekitAgentName: process.env.LIVEKIT_AGENT_NAME || 'kallio_livekit_agent',
   livekitAgentDispatchUrl: process.env.LIVEKIT_AGENT_DISPATCH_URL || '',
   livekitAgentDispatchTokenTtlSeconds: toInt(process.env.LIVEKIT_AGENT_DISPATCH_TOKEN_TTL_SECONDS, 120),
-  livekitAgentReadyTimeoutMs: toInt(process.env.LIVEKIT_AGENT_READY_TIMEOUT_MS, 8_000),
+  livekitAgentReadyTimeoutMs: toInt(process.env.LIVEKIT_AGENT_READY_TIMEOUT_MS, 25_000),
+  livekitBrowserLocalSttEnabled: toBool(process.env.LIVEKIT_BROWSER_LOCAL_STT_ENABLED, false),
+  livekitDuplicateTranscriptCooldownMs: toInt(process.env.LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS, 6_000),
 
   sarvamTtsModel: process.env.SARVAM_TTS_MODEL || 'bulbul:v3',
   sarvamSpeaker: process.env.SARVAM_SPEAKER || 'shubh',

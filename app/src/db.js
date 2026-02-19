@@ -33,7 +33,8 @@ const finalizeExtraColumns = [
   'transcript_turns',
   'model_id',
   'model_provider',
-  'runtime_transport'
+  'runtime_transport',
+  'livekit_failure_reason'
 ];
 
 function maskNumber(number) {
@@ -61,7 +62,14 @@ function normalizeAgentConfig(input = {}) {
 
 function isMissingColumnError(error) {
   const message = String(error?.message || '').toLowerCase();
-  return message.includes('column') && message.includes('does not exist');
+  const code = String(error?.code || '').toUpperCase();
+  if (code === '42703' || code === 'PGRST204') {
+    return true;
+  }
+  const sqlMissingColumn = message.includes('column') && message.includes('does not exist');
+  const schemaCacheMissingColumn =
+    message.includes('schema cache') && message.includes('could not find') && message.includes('column');
+  return sqlMissingColumn || schemaCacheMissingColumn;
 }
 
 function omitKeys(payload, keys) {
@@ -232,7 +240,8 @@ export async function finalizeCallRecord({
   nextAction = null,
   modelId = null,
   modelProvider = null,
-  runtimeTransport = null
+  runtimeTransport = null,
+  livekitFailureReason = null
 }) {
   const payload = {
     ended_at: endedAt,
@@ -251,7 +260,8 @@ export async function finalizeCallRecord({
     next_action: nextAction,
     model_id: modelId,
     model_provider: modelProvider,
-    runtime_transport: runtimeTransport
+    runtime_transport: runtimeTransport,
+    livekit_failure_reason: livekitFailureReason
   };
 
   if (!supabase) {

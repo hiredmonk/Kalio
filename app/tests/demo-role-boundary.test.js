@@ -26,6 +26,9 @@ test('buildDemoSystemPrompt enforces human-customer role boundary', () => {
   assert.match(prompt, /Role boundary: you are only the sales agent/i);
   assert.match(prompt, /Never role-play both sides/i);
   assert.match(prompt, /Never output scripted prefixes like "Customer:", "Caller:", or "User:"/i);
+  assert.match(prompt, /Follow this exact 5-step demo flow/i);
+  assert.match(prompt, /Qualification must capture budget, property preference, preferred location, and timeline/i);
+  assert.match(prompt, /If objection appears \(price, possession, trust\)/i);
   assert.match(prompt, /wait for real customer speech/i);
   assert.match(prompt, /one short check-in and then wait/i);
   assert.match(prompt, /Do not continue speaking unless a new user utterance is detected/i);

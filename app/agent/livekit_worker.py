@@ -12,11 +12,10 @@ import asyncio
 import inspect
 import json
 import os
-import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli
+from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt as lk_stt
 from livekit.plugins import openai, sarvam, silero
 
 
@@ -31,6 +30,33 @@ def _env_int(name: str, default: int) -> int:
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name, "true" if default else "false").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _normalize_transcript(value: str | None) -> str:
+    if not value:
+        return ""
+    normalized = " ".join(str(value).strip().lower().split())
+    return normalized
+
+
+def _stt_supports_streaming(stt_backend: Any) -> bool:
+    if stt_backend is None:
+        return False
+    capabilities = getattr(stt_backend, "capabilities", None)
+    if capabilities is not None:
+        streaming = getattr(capabilities, "streaming", None)
+        if isinstance(streaming, bool):
+            return streaming
+    return False
 
 
 @dataclass
@@ -70,6 +96,67 @@ class KallioSalesAgent(Agent):
 
 CONTROL_TOPIC = "agent-control"
 EVENTS_TOPIC = "agent-events"
+SARVAM_MODEL_SPEAKER_COMPATIBILITY = {
+    "bulbul:v2": {
+        "anushka",
+        "manisha",
+        "vidya",
+        "arya",
+        "abhilash",
+        "karun",
+        "hitesh",
+    },
+    "bulbul:v3": {
+        "shubh",
+        "ritu",
+        "rahul",
+        "pooja",
+        "simran",
+        "kavya",
+        "amit",
+        "ratan",
+        "rohan",
+        "dev",
+        "ishita",
+        "shreya",
+        "manan",
+        "sumit",
+        "priya",
+        "aditya",
+        "kabir",
+        "neha",
+        "varun",
+        "roopa",
+        "aayan",
+        "ashutosh",
+        "advait",
+        "amelia",
+        "sophia",
+    },
+}
+
+
+def _normalize_sarvam_model(model: str) -> str:
+    normalized = str(model or "").strip().lower()
+    if normalized == "bulbul:v3-beta":
+        return "bulbul:v3"
+    return normalized
+
+
+def _validate_sarvam_speaker(model: str, speaker: str) -> tuple[bool, str | None]:
+    normalized_model = _normalize_sarvam_model(model)
+    normalized_speaker = str(speaker or "").strip().lower()
+    compatible = SARVAM_MODEL_SPEAKER_COMPATIBILITY.get(normalized_model)
+    if compatible is None:
+        return True, None
+    if normalized_speaker in compatible:
+        return True, None
+    compatible_list = ", ".join(sorted(compatible))
+    message = (
+        f"Speaker '{speaker}' is not compatible with model '{normalized_model}'. "
+        f"Compatible speakers: {compatible_list}"
+    )
+    return False, message
 
 
 async def _publish_event(ctx: JobContext, event: dict[str, Any]) -> None:
@@ -175,15 +262,15 @@ def _register_room_handler(room: Any, event_name: str, handler: Any) -> bool:
         return False
 
 
-async def _invoke_session_reply(session: AgentSession) -> str:
+async def _invoke_session_reply(session: AgentSession) -> tuple[str, Any]:
     for method_name in ("generate_reply", "respond", "request_response"):
         method = getattr(session, method_name, None)
         if not callable(method):
             continue
         result = method()
         if inspect.isawaitable(result):
-            await result
-        return method_name
+            result = await result
+        return method_name, result
     raise RuntimeError("AgentSession does not expose generate_reply/respond/request_response")
 
 
@@ -207,7 +294,12 @@ class LivekitControlAdapter:
         self._session = session
         self._metadata = metadata
         self._active_response_id: str | None = None
-        self._active_task: asyncio.Task[None] | None = None
+        self._active_speech_handle: Any | None = None
+        self._cancelled_response_ids: set[str] = set()
+        self._response_ids_seen: set[str] = set()
+        self._last_user_transcript_normalized: str = ""
+        self._last_user_transcript_at_ms: int = 0
+        self._duplicate_cooldown_ms = _env_int("LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS", 6_000)
         self._lock = asyncio.Lock()
 
     async def handle_message(self, message: dict[str, Any], sender: str | None) -> None:
@@ -228,15 +320,77 @@ class LivekitControlAdapter:
 
         await self._publish_error(f"unsupported control message type: {msg_type}")
 
+    def bind_session_events(self) -> None:
+        def _spawn(coro: Any) -> None:
+            if inspect.isawaitable(coro):
+                asyncio.create_task(coro)
+
+        def _on_user_input_transcribed(event: Any) -> None:
+            _spawn(self._handle_user_input_transcribed(event))
+
+        def _on_agent_state_changed(event: Any) -> None:
+            _spawn(
+                _publish_event(
+                    self._ctx,
+                    {
+                        "type": "agent.state_changed",
+                        "old_state": getattr(event, "old_state", None),
+                        "new_state": getattr(event, "new_state", None),
+                    },
+                )
+            )
+
+        def _on_user_state_changed(event: Any) -> None:
+            _spawn(
+                _publish_event(
+                    self._ctx,
+                    {
+                        "type": "user.state_changed",
+                        "old_state": getattr(event, "old_state", None),
+                        "new_state": getattr(event, "new_state", None),
+                    },
+                )
+            )
+
+        def _on_speech_created(event: Any) -> None:
+            _spawn(self._handle_speech_created(event))
+
+        def _on_error(event: Any) -> None:
+            source = getattr(event, "source", None)
+            error = getattr(event, "error", None)
+            reason_code = getattr(event, "reason_code", None) or getattr(error, "reason_code", None)
+            _spawn(
+                _publish_event(
+                    self._ctx,
+                    {
+                        "type": "error",
+                        "error": {
+                            "message": str(error)[:220] if error else "unknown session error",
+                            "source": str(source)[:120] if source else None,
+                            "reason_code": str(reason_code)[:120] if reason_code else None,
+                        },
+                    },
+                )
+            )
+
+        self._session.on("user_input_transcribed", _on_user_input_transcribed)
+        self._session.on("agent_state_changed", _on_agent_state_changed)
+        self._session.on("user_state_changed", _on_user_state_changed)
+        self._session.on("speech_created", _on_speech_created)
+        self._session.on("error", _on_error)
+
     async def shutdown(self) -> None:
-        task = self._active_task
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except Exception:
-                pass
-        self._active_task = None
+        speech_handle = self._active_speech_handle
+        if speech_handle is not None:
+            interrupt = getattr(speech_handle, "interrupt", None)
+            if callable(interrupt):
+                try:
+                    maybe_future = interrupt(force=True)
+                    if inspect.isawaitable(maybe_future):
+                        await maybe_future
+                except Exception:
+                    pass
+        self._active_speech_handle = None
         self._active_response_id = None
 
     async def _handle_session_update(self, message: dict[str, Any]) -> None:
@@ -251,78 +405,180 @@ class LivekitControlAdapter:
                     "model_id": self._metadata.model_id,
                     "call_id": self._metadata.call_id,
                     "has_session_payload": isinstance(session_payload, dict),
+                    "worker_turn_control": "worker",
                 },
             },
         )
 
+    def _extract_response_id(self, speech_handle: Any) -> str:
+        handle_id = getattr(speech_handle, "id", None)
+        if isinstance(handle_id, str) and handle_id.strip():
+            return handle_id.strip()
+        return f"resp_fallback_{int(asyncio.get_event_loop().time() * 1000)}"
+
+    def _speech_done(self, speech_handle: Any) -> bool:
+        done_attr = getattr(speech_handle, "done", None)
+        if callable(done_attr):
+            try:
+                return bool(done_attr())
+            except Exception:
+                return False
+        return bool(done_attr)
+
+    def _is_duplicate_user_transcript(self, transcript: str) -> tuple[bool, str]:
+        normalized = _normalize_transcript(transcript)
+        if not normalized:
+            return True, "empty_transcript"
+        now_ms = int(asyncio.get_event_loop().time() * 1000)
+        if (
+            self._last_user_transcript_normalized
+            and self._last_user_transcript_normalized == normalized
+            and now_ms - self._last_user_transcript_at_ms <= self._duplicate_cooldown_ms
+        ):
+            return True, "duplicate_user_transcript"
+
+        self._last_user_transcript_normalized = normalized
+        self._last_user_transcript_at_ms = now_ms
+        return False, "accepted"
+
+    async def _handle_user_input_transcribed(self, event: Any) -> None:
+        transcript = str(getattr(event, "transcript", "") or "").strip()
+        is_final = bool(getattr(event, "is_final", False))
+        if not transcript:
+            return
+
+        if is_final:
+            blocked, reason = self._is_duplicate_user_transcript(transcript)
+            if blocked:
+                await _publish_event(
+                    self._ctx,
+                    {
+                        "type": "user.transcript.rejected",
+                        "transcript_preview": transcript[:120],
+                        "reason": reason,
+                        "provider": "livekit_worker_stt",
+                    },
+                )
+                return
+
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "conversation.item.input_audio_transcription.completed" if is_final else "conversation.item.input_audio_transcription.partial",
+                "transcript": transcript,
+                "is_final": is_final,
+                "provider": "livekit_worker_stt",
+                "language": getattr(event, "language", None),
+                "speaker_id": getattr(event, "speaker_id", None),
+            },
+        )
+
+    async def _register_speech_handle(
+        self,
+        speech_handle: Any,
+        *,
+        source: str,
+        sender: str | None = None,
+        adapter_method: str | None = None,
+    ) -> None:
+        response_id = self._extract_response_id(speech_handle)
+        async with self._lock:
+            if response_id in self._response_ids_seen:
+                return
+            self._response_ids_seen.add(response_id)
+            self._active_response_id = response_id
+            self._active_speech_handle = speech_handle
+
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "response.created",
+                "response": {
+                    "id": response_id,
+                },
+                "sender": sender,
+                "adapter": {
+                    "source": source,
+                    "method": adapter_method,
+                },
+            },
+        )
+
+        callback = getattr(speech_handle, "add_done_callback", None)
+        if callable(callback):
+            def _on_done(done_handle: Any) -> None:
+                asyncio.create_task(self._on_speech_done(done_handle))
+
+            callback(_on_done)
+            return
+
+        await self._on_speech_done(speech_handle)
+
+    async def _on_speech_done(self, speech_handle: Any) -> None:
+        response_id = self._extract_response_id(speech_handle)
+        async with self._lock:
+            was_cancelled = response_id in self._cancelled_response_ids
+            if was_cancelled:
+                self._cancelled_response_ids.discard(response_id)
+            if self._active_response_id == response_id:
+                self._active_response_id = None
+                self._active_speech_handle = None
+
+        if was_cancelled:
+            return
+
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "response.output_audio.done",
+                "response_id": response_id,
+            },
+        )
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "response.done",
+                "response": {
+                    "id": response_id,
+                    "output": [],
+                },
+            },
+        )
+
+    async def _handle_speech_created(self, event: Any) -> None:
+        speech_handle = getattr(event, "speech_handle", None)
+        if speech_handle is None:
+            return
+        await self._register_speech_handle(
+            speech_handle,
+            source=f"session_{getattr(event, 'source', 'generate_reply')}",
+            sender=None,
+            adapter_method=getattr(event, "source", None),
+        )
+
     async def _handle_response_create(self, sender: str | None) -> None:
         async with self._lock:
-            if self._active_task and not self._active_task.done():
+            if self._active_speech_handle is not None and not self._speech_done(self._active_speech_handle):
                 await self._publish_error("response already in progress")
                 return
-            response_id = f"resp_{uuid.uuid4().hex[:12]}"
-            self._active_response_id = response_id
-            await _publish_event(
-                self._ctx,
-                {
-                    "type": "response.created",
-                    "response": {
-                        "id": response_id,
-                    },
-                    "sender": sender,
-                },
-            )
-            self._active_task = asyncio.create_task(self._run_response(response_id))
-
-    async def _handle_response_cancel(self) -> None:
-        async with self._lock:
-            if not self._active_task or self._active_task.done() or not self._active_response_id:
-                await self._publish_error("no active response found")
-                return
-            self._active_task.cancel()
-
-    async def _run_response(self, response_id: str) -> None:
         method_name = None
         try:
-            method_name = await _invoke_session_reply(self._session)
-            await _publish_event(
-                self._ctx,
-                {
-                    "type": "response.output_audio.done",
-                    "response_id": response_id,
-                },
+            method_name, speech_handle = await _invoke_session_reply(self._session)
+            if speech_handle is None:
+                raise RuntimeError("session reply did not return a speech handle")
+            await self._register_speech_handle(
+                speech_handle,
+                source="control_response_create",
+                sender=sender,
+                adapter_method=method_name,
             )
-            await _publish_event(
-                self._ctx,
-                {
-                    "type": "response.done",
-                    "response": {
-                        "id": response_id,
-                        "output": [],
-                    },
-                    "adapter": {
-                        "method": method_name,
-                    },
-                },
-            )
-        except asyncio.CancelledError:
-            await _publish_event(
-                self._ctx,
-                {
-                    "type": "response.cancelled",
-                    "response": {
-                        "id": response_id,
-                    },
-                },
-            )
-            raise
         except Exception as error:
             await _publish_event(
                 self._ctx,
                 {
                     "type": "response.failed",
                     "response": {
-                        "id": response_id,
+                        "id": self._active_response_id or None,
                     },
                     "error": {
                         "message": str(error),
@@ -330,19 +586,47 @@ class LivekitControlAdapter:
                     },
                 },
             )
-        finally:
-            async with self._lock:
-                self._active_task = None
-                self._active_response_id = None
 
-    async def _publish_error(self, message: str) -> None:
+    async def _handle_response_cancel(self) -> None:
+        async with self._lock:
+            if not self._active_speech_handle or not self._active_response_id:
+                await self._publish_error("no active response found")
+                return
+            response_id = self._active_response_id
+            speech_handle = self._active_speech_handle
+            self._cancelled_response_ids.add(response_id)
+            self._active_response_id = None
+            self._active_speech_handle = None
+
+        interrupt = getattr(speech_handle, "interrupt", None)
+        if callable(interrupt):
+            try:
+                maybe_future = interrupt(force=True)
+                if inspect.isawaitable(maybe_future):
+                    await maybe_future
+            except Exception:
+                pass
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "response.cancelled",
+                "response": {
+                    "id": response_id,
+                },
+            },
+        )
+
+    async def _publish_error(self, message: str, reason_code: str | None = None) -> None:
+        error_payload: dict[str, Any] = {
+            "message": message[:220],
+        }
+        if reason_code:
+            error_payload["reason_code"] = reason_code[:120]
         await _publish_event(
             self._ctx,
             {
                 "type": "error",
-                "error": {
-                    "message": message[:220],
-                },
+                "error": error_payload,
             },
         )
 
@@ -352,20 +636,79 @@ async def entrypoint(ctx: JobContext) -> None:
 
     metadata = parse_session_metadata(getattr(ctx.room, "metadata", None))
     instructions = metadata.instructions
+    sarvam_model = _env("SARVAM_TTS_MODEL", "bulbul:v3")
+    sarvam_speaker = _env("SARVAM_SPEAKER", "shubh")
+    sarvam_language = _env("SARVAM_TARGET_LANGUAGE_CODE", "en-IN")
 
-    tts = sarvam.TTS(
-        model=_env("SARVAM_TTS_MODEL", "bulbul:v3"),
-        speaker=_env("SARVAM_SPEAKER", "shubh"),
-        target_language_code=_env("SARVAM_TARGET_LANGUAGE_CODE", "en-IN"),
-    )
+    speaker_ok, speaker_error = _validate_sarvam_speaker(sarvam_model, sarvam_speaker)
+    if not speaker_ok:
+        await _publish_event(
+            ctx,
+            {
+                "type": "error",
+                "error": {
+                    "message": speaker_error,
+                    "reason_code": "config_invalid_sarvam_voice",
+                    "sarvam_tts_model": sarvam_model,
+                    "sarvam_speaker": sarvam_speaker,
+                },
+            },
+        )
+        return
+
+    try:
+        tts = sarvam.TTS(
+            model=sarvam_model,
+            speaker=sarvam_speaker,
+            target_language_code=sarvam_language,
+        )
+    except Exception as error:
+        message = str(error)
+        reason_code = "config_invalid_sarvam_voice" if "not compatible" in message.lower() else "worker_tts_init_failed"
+        await _publish_event(
+            ctx,
+            {
+                "type": "error",
+                "error": {
+                    "message": message[:220],
+                    "reason_code": reason_code,
+                    "sarvam_tts_model": sarvam_model,
+                    "sarvam_speaker": sarvam_speaker,
+                },
+            },
+        )
+        return
+
+    stt_backend = None
+    openai_stt_model = _env("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
+    openai_stt_lang = _env("OPENAI_STT_LANGUAGE", "en")
+    openai_stt_ctor = getattr(openai, "STT", None)
+    if callable(openai_stt_ctor):
+        try:
+            stt_backend = openai_stt_ctor(model=openai_stt_model, language=openai_stt_lang)
+        except TypeError:
+            stt_backend = openai_stt_ctor(model=openai_stt_model)
+    enable_vad_fallback = _env_bool("LIVEKIT_ENABLE_VAD_FALLBACK", False)
+    raw_stt_backend = stt_backend
+    raw_stt_streaming_supported = _stt_supports_streaming(raw_stt_backend)
+    should_wrap_stt_stream = raw_stt_backend is not None and not raw_stt_streaming_supported
+    should_enable_vad = enable_vad_fallback or raw_stt_backend is None or should_wrap_stt_stream
+    vad_backend = silero.VAD.load() if should_enable_vad else None
+    if should_wrap_stt_stream and vad_backend is not None:
+        stt_backend = lk_stt.StreamAdapter(stt=raw_stt_backend, vad=vad_backend)
+    stt_streaming_supported = _stt_supports_streaming(stt_backend)
+    turn_detection_mode = "stt" if stt_backend is not None and stt_streaming_supported else "vad"
 
     session = AgentSession(
+        turn_detection=turn_detection_mode,
+        stt=stt_backend,
         llm=openai.LLM(model=_env("OPENAI_REALTIME_MODEL", "gpt-realtime-mini")),
         tts=tts,
-        vad=silero.VAD.load(),
+        vad=vad_backend,
         allow_interruptions=True,
     )
     control_adapter = LivekitControlAdapter(ctx=ctx, session=session, metadata=metadata)
+    control_adapter.bind_session_events()
     stop_event = asyncio.Event()
 
     await _publish_event(
@@ -377,9 +720,37 @@ async def entrypoint(ctx: JobContext) -> None:
                 "language_mode": metadata.language_mode,
                 "model_id": metadata.model_id,
                 "call_id": metadata.call_id,
+                "worker_turn_control": "worker",
+                "stt_configured": stt_backend is not None,
+                "stt_raw_streaming_supported": raw_stt_streaming_supported,
+                "stt_streaming_supported": stt_streaming_supported,
+                "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
+                "turn_detection": turn_detection_mode,
+                "vad_enabled": vad_backend is not None,
             },
         },
     )
+    if stt_backend is None:
+        await _publish_event(
+            ctx,
+            {
+                "type": "error",
+                "error": {
+                    "message": "worker STT backend unavailable; LiveKit turn handling may be degraded",
+                },
+            },
+        )
+    if should_wrap_stt_stream and vad_backend is not None:
+        await _publish_event(
+            ctx,
+            {
+                "type": "warning",
+                "warning": {
+                    "message": "worker STT backend is non-streaming; wrapping with StreamAdapter using VAD",
+                    "reason_code": "stt_stream_adapter_enabled",
+                },
+            },
+        )
 
     async def _handle_incoming_control(*args: Any, **kwargs: Any) -> None:
         text, topic, sender = _extract_control_message(*args, **kwargs)

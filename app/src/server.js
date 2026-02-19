@@ -6,6 +6,7 @@ import websocketPlugin from '@fastify/websocket';
 import { config } from './config.js';
 import { createLivekitAccessToken, createLivekitServerApiToken } from './livekit-token.js';
 import { getVoiceModelById, listVoiceModels, VOICE_MODEL_IDS } from './models.js';
+import { validateSarvamSpeakerForModel } from './sarvam-compat.js';
 import { ensureAdminAuth } from './auth.js';
 import { renderAdminPage } from './admin-page.js';
 import { renderDemoPage } from './demo-page.js';
@@ -147,6 +148,10 @@ function modelAvailability(model) {
     }
     if (String(config.sarvamTtsModel).trim() !== 'bulbul:v3') {
       return { available: false, reason: 'SARVAM_TTS_MODEL must be bulbul:v3 for this runtime' };
+    }
+    const speakerCompatibility = validateSarvamSpeakerForModel(config.sarvamTtsModel, config.sarvamSpeaker);
+    if (!speakerCompatibility.compatible) {
+      return { available: false, reason: speakerCompatibility.reason };
     }
     return { available: true, reason: null };
   }
@@ -319,7 +324,10 @@ function createLivekitConnection({
         participant_identity: participantIdentity,
         expires_at: expiresAt,
         dispatch_status: 'requested',
-        agent_ready_timeout_ms: config.livekitAgentReadyTimeoutMs
+        agent_ready_timeout_ms: config.livekitAgentReadyTimeoutMs,
+        worker_turn_control: 'worker',
+        browser_local_stt_enabled: config.livekitBrowserLocalSttEnabled,
+        duplicate_transcript_cooldown_ms: config.livekitDuplicateTranscriptCooldownMs
       }
     }
   };
@@ -966,6 +974,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
   const startedAt = body.started_at || persistedCall?.started_at || nowIso();
   const endedAt = body.ended_at || nowIso();
   const transcriptTurns = Array.isArray(body.transcript_turns) ? body.transcript_turns : [];
+  const livekitFailureReasonRaw = String(body.livekit_failure_reason || persistedCall?.livekit_failure_reason || '').trim();
+  const livekitFailureReason = livekitFailureReasonRaw || null;
 
   fastify.log.info(
     {
@@ -973,7 +983,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       scenario_id: scenario.id,
       agent_mode: agentMode,
       model_id: modelId,
-      transcript_turn_count: transcriptTurns.length
+      transcript_turn_count: transcriptTurns.length,
+      livekit_failure_reason: livekitFailureReason
     },
     'Finalize call request received'
   );
@@ -1040,7 +1051,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       nextAction: structured.extraction.next_action,
       modelId,
       modelProvider,
-      runtimeTransport
+      runtimeTransport,
+      livekitFailureReason
     });
   } catch (error) {
     fastify.log.error(
@@ -1063,7 +1075,8 @@ fastify.post('/api/calls/:callId/finalize', async (request, reply) => {
       scenario_id: scenario.id,
       agent_mode: agentMode,
       model_id: modelId,
-      outcome: structured.outcome
+      outcome: structured.outcome,
+      livekit_failure_reason: livekitFailureReason
     },
     'Finalize call completed'
   );
@@ -1384,11 +1397,26 @@ try {
     {
       port: config.port,
       openaiConfigured: config.openaiConfigured,
+      livekitConfigured: config.livekitConfigured,
+      sarvamTtsModel: config.sarvamTtsModel,
+      sarvamSpeaker: config.sarvamSpeaker,
       supabaseConfigured: config.supabaseConfigured,
       adminAuthEnabled: config.adminAuthEnabled
     },
     'Kallio MVP server started'
   );
+
+  const sarvamCompatibility = validateSarvamSpeakerForModel(config.sarvamTtsModel, config.sarvamSpeaker);
+  if (!sarvamCompatibility.compatible) {
+    fastify.log.error(
+      {
+        sarvam_tts_model: config.sarvamTtsModel,
+        sarvam_speaker: config.sarvamSpeaker,
+        reason: sarvamCompatibility.reason
+      },
+      'LiveKit Sarvam configuration is invalid; livekit_sarvam_bulbul_v3 sessions will fail'
+    );
+  }
 } catch (error) {
   fastify.log.error({ err: error }, 'Failed to start server');
   process.exit(1);

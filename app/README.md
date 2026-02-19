@@ -61,10 +61,15 @@ Copy `.env.local` and replace placeholders:
 - `LIVEKIT_AGENT_DISPATCH_URL` (optional, defaults to `<LIVEKIT_URL>/twirp/livekit.AgentDispatchService/CreateDispatch`)
 - `LIVEKIT_AGENT_DISPATCH_TOKEN_TTL_SECONDS` (optional, default `120`)
 - `LIVEKIT_AGENT_NAME` (optional, default `kallio_livekit_agent`; must match worker `agent_name` for dispatch)
-- `LIVEKIT_AGENT_READY_TIMEOUT_MS` (optional, default `8000`; browser fail-fast if no agent signal)
+- `LIVEKIT_AGENT_READY_TIMEOUT_MS` (optional, default `25000`; browser wait window for agent readiness)
+- `LIVEKIT_BROWSER_LOCAL_STT_ENABLED` (optional, default `false`; keep browser STT disabled unless explicitly testing fallback mode)
+- `LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS` (optional, default `6000`; duplicate suppression window for LiveKit transcript handling)
 - `LIVEKIT_WORKER_PORT` (optional, default `8091`; avoids conflict with other services using `8081`)
+- `OPENAI_STT_MODEL` (optional, default `gpt-4o-mini-transcribe`; worker-side STT model for LiveKit runtime)
+- `OPENAI_STT_LANGUAGE` (optional, default `en`; worker-side STT language hint)
+- `LIVEKIT_ENABLE_VAD_FALLBACK` (optional, default `false`; enable only if explicitly required for debugging)
 - `SARVAM_TTS_MODEL` (must be `bulbul:v3` for LiveKit runtime)
-- `SARVAM_SPEAKER` (recommended `shubh`)
+- `SARVAM_SPEAKER` (must be compatible with `SARVAM_TTS_MODEL`; for `bulbul:v3` use `shubh`, `ritu`, `priya`, etc.)
 - `SARVAM_TARGET_LANGUAGE_CODE` (optional, default `en-IN`)
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
@@ -79,6 +84,10 @@ Copy `.env.local` and replace placeholders:
 - `LOG_SAMPLE_AUDIO_EVENTS_EVERY` (optional, default `20`)
 
 All runtime dependencies are loaded from `.env.local` via `dotenv`.
+
+Important LiveKit guardrail:
+- `livekit_sarvam_bulbul_v3` is marked unavailable if `SARVAM_TTS_MODEL`/`SARVAM_SPEAKER` are incompatible.
+- Worker emits `reason_code: "config_invalid_sarvam_voice"` when a Sarvam voice config mismatch is detected.
 
 ## Sarvam + LiveKit smoke test
 This repo includes a small script to validate:
@@ -129,7 +138,7 @@ Run `sql/supabase_schema.sql` in Supabase SQL editor.
 ## Deployment (Oracle Ubuntu)
 ```bash
 # from your laptop
-rsync -az app/ ubuntu@141.148.218.107:/home/ubuntu/Kallio/app/
+rsync -az --exclude='.env.local' --exclude='.env.*' app/ ubuntu@141.148.218.107:/home/ubuntu/Kallio/app/
 
 # on server
 cd /home/ubuntu/Kallio/app
@@ -141,6 +150,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kallio
 sudo systemctl enable --now kallio-livekit-worker
 ```
+
+Keep runtime env only on the VM at `/home/ubuntu/Kallio/app/.env.local` and do not sync env files from local.
 
 Check service health:
 ```bash

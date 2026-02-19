@@ -529,11 +529,12 @@ export function renderDemoPage() {
     const HIGH_FREQUENCY_EVENT_SAMPLE = 25;
     const BARGE_IN_CANCEL_COOLDOWN_MS = 500;
     const DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 2500;
+    const LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 6000;
     const ASSISTANT_ECHO_WINDOW_MS = 2200;
     const SHORT_TRANSCRIPT_MAX_CHARS = 8;
     const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
     const TRANSCRIPT_SIMILARITY_BLOCK_THRESHOLD = 0.82;
-    const LIVEKIT_AGENT_READY_TIMEOUT_MS_DEFAULT = 8000;
+    const LIVEKIT_AGENT_READY_TIMEOUT_MS_DEFAULT = 25000;
     const GREETING_ONLY_TOKENS = new Set([
       'hi',
       'hello',
@@ -565,6 +566,9 @@ export function renderDemoPage() {
       micStream: null,
       livekitRoom: null,
       speechRecognizer: null,
+      livekitWorkerOwnsTurns: false,
+      livekitBrowserLocalSttEnabled: false,
+      livekitDuplicateTranscriptCooldownMs: LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS,
       lastTurnKey: null,
       initialGreetingSent: false,
       turnState: TURN_STATES.CALL_ENDED,
@@ -583,6 +587,7 @@ export function renderDemoPage() {
       livekitAgentReadyTimer: null,
       livekitAgentReadyReceived: false,
       livekitExpectedRoomName: null,
+      livekitFailureReason: null,
       realtimeDeltaEventCount: 0,
       debugEvents: [],
       debugSeq: 0,
@@ -730,24 +735,70 @@ export function renderDemoPage() {
       }
     }
 
+    function classifyLivekitFailureReason(reason) {
+      const normalized = String(reason || '').trim().toLowerCase();
+      if (!normalized) {
+        return null;
+      }
+      if (normalized === 'livekit_agent_unavailable_timeout') {
+        return 'worker_not_joined';
+      }
+      if (normalized === 'livekit_disconnected') {
+        return 'connection_disconnected';
+      }
+      if (normalized === 'livekit_worker_config_invalid') {
+        return 'config_invalid_sarvam_voice';
+      }
+      if (normalized.includes('dispatch')) {
+        return 'dispatch_failed';
+      }
+      return null;
+    }
+
+    function maybeSendInitialGreetingAfterLivekitReady(source = 'unknown') {
+      if (state.callModelProvider !== 'livekit') {
+        return false;
+      }
+      if (!state.livekitAgentReadyReceived || state.initialGreetingSent) {
+        return false;
+      }
+      if (!state.controlChannel || state.controlChannel.readyState !== 'open') {
+        pushDebugEvent(
+          'livekit.initial_greeting_waiting_control_channel',
+          { source },
+          { category: 'turns' }
+        );
+        return false;
+      }
+
+      state.initialGreetingSent = true;
+      setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'livekit_agent_ready');
+      pushDebugEvent(
+        'livekit.initial_greeting_dispatch',
+        { source },
+        { category: 'turns' }
+      );
+      return requestAssistantResponse('initial_greeting');
+    }
+
     function markLivekitAgentReady(signal, details = null) {
       if (state.callModelProvider !== 'livekit') {
         return;
       }
-      if (state.livekitAgentReadyReceived) {
-        return;
+      if (!state.livekitAgentReadyReceived) {
+        state.livekitAgentReadyReceived = true;
+        clearLivekitAgentReadyTimer(false);
+        pushDebugEvent(
+          'livekit.agent_ready',
+          {
+            signal: signal || 'unknown',
+            room_name: state.livekitExpectedRoomName || null,
+            details: details || null
+          },
+          { category: 'realtime' }
+        );
       }
-      state.livekitAgentReadyReceived = true;
-      clearLivekitAgentReadyTimer(false);
-      pushDebugEvent(
-        'livekit.agent_ready',
-        {
-          signal: signal || 'unknown',
-          room_name: state.livekitExpectedRoomName || null,
-          details: details || null
-        },
-        { category: 'realtime' }
-      );
+      maybeSendInitialGreetingAfterLivekitReady('agent_ready:' + String(signal || 'unknown'));
     }
 
     function scheduleLivekitAgentReadyTimeout(timeoutMs, roomName) {
@@ -771,12 +822,20 @@ export function renderDemoPage() {
         }
         pushDebugEvent(
           'livekit.agent_unavailable',
-          { timeout_ms: safeTimeoutMs, room_name: state.livekitExpectedRoomName },
+          {
+            timeout_ms: safeTimeoutMs,
+            room_name: state.livekitExpectedRoomName,
+            failure_reason: 'worker_not_joined'
+          },
           { category: 'realtime', level: 'error' }
         );
         setStatus('LiveKit agent unavailable. Call stopped before assistant joined.', false);
         Promise.resolve(
-          stopDemoCall('livekit_agent_unavailable_timeout', 'LiveKit agent unavailable. Click New Call to save and reset.')
+          stopDemoCall(
+            'livekit_agent_unavailable_timeout',
+            'LiveKit agent unavailable. Click New Call to save and reset.',
+            'worker_not_joined'
+          )
         ).catch((error) => {
           pushDebugEvent(
             'livekit.agent_unavailable_stop_failed',
@@ -925,6 +984,21 @@ export function renderDemoPage() {
       state.lastAssistantTranscriptAtMs = Date.now();
     }
 
+    function isLivekitWorkerTurnManaged() {
+      return state.callModelProvider === 'livekit' && state.livekitWorkerOwnsTurns;
+    }
+
+    function effectiveDuplicateTranscriptCooldownMs() {
+      if (state.callModelProvider !== 'livekit') {
+        return DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      }
+      const configured = Number.parseInt(String(state.livekitDuplicateTranscriptCooldownMs || ''), 10);
+      if (Number.isFinite(configured) && configured > 0) {
+        return configured;
+      }
+      return LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+    }
+
     function shouldAcceptUserTranscript(transcript) {
       const normalized = normalizeTranscriptForHeuristics(transcript);
       if (!normalized) {
@@ -951,7 +1025,7 @@ export function renderDemoPage() {
       const duplicateRecentlyAccepted =
         state.lastAcceptedUserTranscriptNormalized &&
         state.lastAcceptedUserTranscriptNormalized === normalized &&
-        now - state.lastAcceptedUserTranscriptAtMs <= DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+        now - state.lastAcceptedUserTranscriptAtMs <= effectiveDuplicateTranscriptCooldownMs();
       if (duplicateRecentlyAccepted) {
         return { accepted: false, reason: 'duplicate_user_transcript', normalized };
       }
@@ -1436,8 +1510,12 @@ export function renderDemoPage() {
       state.lastAcceptedUserTranscriptNormalized = '';
       state.lastAcceptedUserTranscriptAtMs = 0;
       state.queuedAssistantResponseReason = null;
+      state.livekitWorkerOwnsTurns = false;
+      state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
+      state.livekitFailureReason = null;
       setTurnState(TURN_STATES.CALL_ENDED, 'reset_for_new_call');
       renderStructuredExtraction(null);
       renderTranscript();
@@ -1615,6 +1693,9 @@ export function renderDemoPage() {
       if (event.error?.message) {
         details.error_message = String(event.error.message);
       }
+      if (event.error?.reason_code) {
+        details.error_reason_code = String(event.error.reason_code);
+      }
 
       const level = event.type === 'error' || event.type === 'response.failed' ? 'error' : 'info';
       pushDebugEvent('realtime.event', details, { category: 'realtime', level });
@@ -1624,16 +1705,23 @@ export function renderDemoPage() {
       if (!event || !event.type) {
         return;
       }
-      if (event._provider === 'livekit') {
+      if (event._provider === 'livekit' && event.type !== 'error') {
         markLivekitAgentReady('event:' + event.type, { from: event._from || null, topic: event._topic || null });
       }
       maybeLogRealtimeEvent(event);
 
       if (event.type === 'session.updated') {
+        if (state.callModelProvider === 'livekit') {
+          const workerTurnControl = String(event?.session?.worker_turn_control || '').trim();
+          if (workerTurnControl) {
+            state.livekitWorkerOwnsTurns = workerTurnControl === 'worker';
+          }
+        }
         pushDebugEvent(
           'session.update.acknowledged',
           {
-            turn_state: state.turnState
+            turn_state: state.turnState,
+            worker_turn_control: state.callModelProvider === 'livekit' ? state.livekitWorkerOwnsTurns : null
           },
           { category: 'realtime' }
         );
@@ -1642,6 +1730,33 @@ export function renderDemoPage() {
 
       if (event.type === 'error') {
         const errorMessage = String(event.error?.message || '');
+        const errorReasonCode = String(event.error?.reason_code || '').trim().toLowerCase();
+        if (state.callModelProvider === 'livekit' && errorReasonCode === 'config_invalid_sarvam_voice') {
+          state.livekitFailureReason = 'config_invalid_sarvam_voice';
+          pushDebugEvent(
+            'livekit.worker_config_invalid',
+            {
+              error_message: errorMessage.slice(0, 220),
+              reason_code: errorReasonCode
+            },
+            { category: 'realtime', level: 'error' }
+          );
+          setStatus('LiveKit worker config invalid (Sarvam speaker/model mismatch).', false);
+          Promise.resolve(
+            stopDemoCall(
+              'livekit_worker_config_invalid',
+              'LiveKit worker config invalid. Click New Call to save and reset.',
+              'config_invalid_sarvam_voice'
+            )
+          ).catch((error) => {
+            pushDebugEvent(
+              'livekit.worker_config_invalid_stop_failed',
+              { message: String(error?.message || error) },
+              { category: 'realtime', level: 'error' }
+            );
+          });
+          return;
+        }
         if (errorMessage.toLowerCase().includes('no active response found')) {
           clearActiveResponse('cancel_failed_no_active');
           maybeDispatchQueuedAssistantResponse('cancel_failed_no_active');
@@ -1661,10 +1776,22 @@ export function renderDemoPage() {
         return;
       }
 
+      if (event.type === 'agent.state_changed') {
+        const nextState = String(event.new_state || '').trim().toLowerCase();
+        if (nextState === 'speaking') {
+          setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'agent_state_speaking');
+        } else if (nextState === 'listening' || nextState === 'idle') {
+          setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'agent_state_' + nextState);
+        }
+        return;
+      }
+
       if (event.type === 'response.created') {
         const hasPendingReason = Boolean(state.pendingAssistantReason);
+        const allowWorkerManagedUnpromptedResponse =
+          isLivekitWorkerTurnManaged() && String(event._provider || '') === 'livekit';
         markResponseActive(event, 'response_created');
-        if (!hasPendingReason) {
+        if (!hasPendingReason && !allowWorkerManagedUnpromptedResponse) {
           pushDebugEvent(
             'assistant.unexpected_response_created',
             { response_id: state.activeResponseId },
@@ -1672,6 +1799,9 @@ export function renderDemoPage() {
           );
           sendResponseCancel('unexpected_response_created');
           return;
+        }
+        if (!hasPendingReason && allowWorkerManagedUnpromptedResponse) {
+          state.pendingAssistantReason = 'worker_auto_after_transcript';
         }
         setTurnState(TURN_STATES.ASSISTANT_RESPONDING, 'response_created');
         return;
@@ -1718,20 +1848,27 @@ export function renderDemoPage() {
           return;
         }
 
-        if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId || state.cancelInFlight) {
-          sendResponseCancel('barge_in_user_transcript');
-          queueAssistantResponse('after_user_transcript', 'barge_in_user_transcript');
-        } else {
-          requestAssistantResponse('after_user_transcript');
+        if (!isLivekitWorkerTurnManaged()) {
+          if (state.turnState === TURN_STATES.ASSISTANT_RESPONDING || state.activeResponseId || state.cancelInFlight) {
+            sendResponseCancel('barge_in_user_transcript');
+            queueAssistantResponse('after_user_transcript', 'barge_in_user_transcript');
+          } else {
+            requestAssistantResponse('after_user_transcript');
+          }
         }
 
         state.lastAcceptedUserTranscriptNormalized = acceptance.normalized;
         state.lastAcceptedUserTranscriptAtMs = Date.now();
         addTurn('user', transcript);
-        setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'user_transcript_completed');
+        if (!isLivekitWorkerTurnManaged()) {
+          setTurnState(TURN_STATES.AWAITING_USER_SPEECH, 'user_transcript_completed');
+        }
         pushDebugEvent(
           'user.turn_accepted',
-          { transcript_preview: transcript.slice(0, 120) },
+          {
+            transcript_preview: transcript.slice(0, 120),
+            provider: isLivekitWorkerTurnManaged() ? 'livekit_worker_stt' : 'realtime_input_audio'
+          },
           { category: 'turns' }
         );
         return;
@@ -1854,6 +1991,30 @@ export function renderDemoPage() {
         state.speechRecognizer.stop();
       } catch {}
       state.speechRecognizer = null;
+    }
+
+    function attachRemoteAudioDebugHandlers(provider) {
+      remoteAudioEl.onplaying = () => {
+        pushDebugEvent(
+          'remote_audio.playing',
+          { provider: provider || null },
+          { category: 'realtime' }
+        );
+      };
+      remoteAudioEl.onpause = () => {
+        pushDebugEvent(
+          'remote_audio.pause',
+          { provider: provider || null },
+          { category: 'realtime' }
+        );
+      };
+      remoteAudioEl.onended = () => {
+        pushDebugEvent(
+          'remote_audio.ended',
+          { provider: provider || null },
+          { category: 'realtime' }
+        );
+      };
     }
 
     function startLocalSpeechRecognitionForLivekit() {
@@ -1998,6 +2159,7 @@ export function renderDemoPage() {
       const pc = new RTCPeerConnection();
       state.pc = pc;
       state.micStream = micStream;
+      attachRemoteAudioDebugHandlers('openai');
 
       micStream.getTracks().forEach((track) => pc.addTrack(track, micStream));
 
@@ -2120,6 +2282,22 @@ export function renderDemoPage() {
       state.micStream = micStream;
       state.pc = null;
       state.dc = null;
+      state.livekitWorkerOwnsTurns = String(connectionPayload?.worker_turn_control || '').trim() === 'worker';
+      state.livekitBrowserLocalSttEnabled = Boolean(connectionPayload?.browser_local_stt_enabled);
+      state.livekitDuplicateTranscriptCooldownMs = Number.parseInt(
+        String(connectionPayload?.duplicate_transcript_cooldown_ms || LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS),
+        10
+      );
+      attachRemoteAudioDebugHandlers('livekit');
+      pushDebugEvent(
+        'livekit.turn_control.mode',
+        {
+          worker_turn_control: state.livekitWorkerOwnsTurns,
+          browser_local_stt_enabled: state.livekitBrowserLocalSttEnabled,
+          duplicate_transcript_cooldown_ms: effectiveDuplicateTranscriptCooldownMs()
+        },
+        { category: 'realtime' }
+      );
 
       room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
         if (!track || track.kind !== 'audio') {
@@ -2218,7 +2396,12 @@ export function renderDemoPage() {
       await room.localParticipant.publishTrack(localAudioTrack);
 
       state.controlChannel = createLivekitControlChannel(room);
-      startLocalSpeechRecognitionForLivekit();
+      maybeSendInitialGreetingAfterLivekitReady('control_channel_ready');
+      if (state.livekitBrowserLocalSttEnabled) {
+        startLocalSpeechRecognitionForLivekit();
+      } else {
+        pushDebugEvent('livekit.local_stt_disabled', null, { category: 'realtime' });
+      }
       sendRealtimeSessionUpdate();
       pushDebugEvent(
         'livekit.connect.success',
@@ -2234,9 +2417,8 @@ export function renderDemoPage() {
       addTurn('system', 'LiveKit channel connected for ' + scenario.label + '.');
       scheduleLivekitAgentReadyTimeout(connectionPayload.agent_ready_timeout_ms, connectionPayload.room_name || null);
       if (!state.initialGreetingSent) {
-        state.initialGreetingSent = true;
-        setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'livekit_connected');
-        requestAssistantResponse('initial_greeting');
+        setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'livekit_connected_waiting_agent');
+        pushDebugEvent('livekit.initial_greeting_waiting_for_agent', null, { category: 'turns' });
       }
     }
 
@@ -2308,8 +2490,12 @@ export function renderDemoPage() {
       state.lastAcceptedUserTranscriptNormalized = '';
       state.lastAcceptedUserTranscriptAtMs = 0;
       state.queuedAssistantResponseReason = null;
+      state.livekitWorkerOwnsTurns = false;
+      state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
+      state.livekitFailureReason = null;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.CALL_ENDED, 'cleanup');
       remoteAudioEl.onplaying = null;
@@ -2377,9 +2563,13 @@ export function renderDemoPage() {
       state.lastAcceptedUserTranscriptNormalized = '';
       state.lastAcceptedUserTranscriptAtMs = 0;
       state.queuedAssistantResponseReason = null;
+      state.livekitWorkerOwnsTurns = false;
+      state.livekitBrowserLocalSttEnabled = false;
+      state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
       clearLivekitAgentReadyTimer(true);
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
+      state.livekitFailureReason = null;
       state.realtimeDeltaEventCount = 0;
       setTurnState(TURN_STATES.AWAITING_INITIAL_GREETING, 'call_start_requested');
       renderStructuredExtraction(null);
@@ -2459,12 +2649,26 @@ export function renderDemoPage() {
       }
     }
 
-    async function stopDemoCall(reason = 'user_stop', finalStatusText = 'Call stopped. Click New Call to save and reset.') {
-      if (state.phase !== PHASES.LIVE) {
+    async function stopDemoCall(
+      reason = 'user_stop',
+      finalStatusText = 'Call stopped. Click New Call to save and reset.',
+      failureReasonOverride = null
+    ) {
+      if (state.phase !== PHASES.LIVE && state.phase !== PHASES.STARTING) {
         return;
       }
 
-      pushDebugEvent('call.stop_requested', { call_id: state.callId, reason }, { category: 'lifecycle' });
+      const livekitFailureReason = failureReasonOverride || classifyLivekitFailureReason(reason);
+      state.livekitFailureReason = livekitFailureReason || null;
+      pushDebugEvent(
+        'call.stop_requested',
+        {
+          call_id: state.callId,
+          reason,
+          livekit_failure_reason: state.livekitFailureReason
+        },
+        { category: 'lifecycle' }
+      );
       if (!state.callId) {
         await cleanupRealtime();
         clearForNextCall();
@@ -2482,7 +2686,9 @@ export function renderDemoPage() {
         runtimeTransport: state.callRuntimeTransport,
         startedAt: state.startedAt,
         stoppedAt: new Date().toISOString(),
-        transcriptTurns: state.transcriptTurns.slice()
+        transcriptTurns: state.transcriptTurns.slice(),
+        stopReason: reason,
+        livekitFailureReason: state.livekitFailureReason
       };
 
       setPhase(PHASES.STARTING);
@@ -2502,7 +2708,11 @@ export function renderDemoPage() {
       setStatus(finalStatusText, false);
       pushDebugEvent(
         'call.stopped_unsaved',
-        { call_id: finalizeSnapshot.callId, reason },
+        {
+          call_id: finalizeSnapshot.callId,
+          reason,
+          livekit_failure_reason: finalizeSnapshot.livekitFailureReason || null
+        },
         { category: 'lifecycle' }
       );
     }
@@ -2552,7 +2762,9 @@ export function renderDemoPage() {
             runtime_transport: pending.runtimeTransport,
             started_at: pending.startedAt,
             ended_at: pending.stoppedAt || new Date().toISOString(),
-            transcript_turns: pending.transcriptTurns
+            transcript_turns: pending.transcriptTurns,
+            stop_reason: pending.stopReason || null,
+            livekit_failure_reason: pending.livekitFailureReason || null
           })
         });
         pushDebugEvent(

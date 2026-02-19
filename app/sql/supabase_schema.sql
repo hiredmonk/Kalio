@@ -32,6 +32,7 @@ create table if not exists calls (
   model_id text,
   model_provider text,
   runtime_transport text,
+  livekit_failure_reason text,
   intent text,
   property_type text,
   budget_range text,
@@ -51,6 +52,7 @@ alter table if exists calls add column if not exists language_mode text;
 alter table if exists calls add column if not exists model_id text;
 alter table if exists calls add column if not exists model_provider text;
 alter table if exists calls add column if not exists runtime_transport text;
+alter table if exists calls add column if not exists livekit_failure_reason text;
 alter table if exists calls add column if not exists intent text;
 alter table if exists calls add column if not exists property_type text;
 alter table if exists calls add column if not exists budget_range text;
