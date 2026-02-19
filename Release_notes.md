@@ -96,3 +96,56 @@ Environment: `https://kallio.clawflip.shop/demo`
   - `OPENAI_LLM_MODEL=gpt-4o-mini`
 - Restarted service:
   - `kallio-livekit-worker` active after restart at `2026-02-19 09:00:17 UTC`
+
+---
+
+## Hotfix Addendum - LiveKit Listening/Transcript Recovery
+
+Date: 2026-02-19
+Environment: `https://kallio.clawflip.shop/demo`
+
+### Observed Issue
+- Assistant greeting audio played, turn moved to `awaiting_user_speech`, but user turns did not advance.
+- Browser debug traces lacked `conversation.item.input_audio_transcription.completed` events after greeting.
+
+### Fix Implemented
+- Worker now connects with `auto_subscribe=audio_only` to enforce inbound audio subscription for agent jobs.
+- Worker emits richer diagnostics for session/input path:
+  - `livekit.room.connected`
+  - `livekit.participant.connected` / `livekit.participant.disconnected`
+  - `livekit.track.subscribed`
+  - `livekit.stt.pipeline.ready`
+  - `livekit.stt.transcript.partial` / `livekit.stt.transcript.final`
+- Browser now logs `user.state_changed` transitions with `old_state`/`new_state`.
+- Browser adds a worker transcript watchdog (`12000ms`) in worker-turn mode:
+  - if no worker transcript final event appears while waiting for user speech, browser enables local STT fallback and logs `livekit.local_stt_fallback_enabled`.
+  - if worker transcript resumes, fallback is stopped and logged with `livekit.local_stt_fallback_recovered`.
+
+### Validation Targets
+- After greeting, at least one worker transcript event family appears for user speech.
+- If worker transcript is delayed/missing, local fallback engages and the user can still continue conversation.
+
+### Deployment Verification (VM)
+- Code synced to VM with env-safe deploy:
+  - `rsync -az --exclude='.env.local' --exclude='.env.*' app/ ubuntu@141.148.218.107:/home/ubuntu/Kallio/app/`
+- Services restarted and verified active:
+  - `kallio=active`
+  - `kallio-livekit-worker=active`
+- Worker deployment markers verified on VM:
+  - `AutoSubscribe.AUDIO_ONLY`
+  - `livekit.room.connected`
+  - `livekit.stt.pipeline.ready`
+  - `livekit.stt.transcript.final`
+- VM health check passed:
+  - `GET http://127.0.0.1:3002/health` returned `status=ok` at `2026-02-19T09:55:35.965Z`
+- Session creation and dispatch validated in service logs:
+  - `POST /api/voice/session` processed at `2026-02-19 09:56:01 UTC`
+  - call id `1a068c72-044e-46d1-a5c5-afd325ac8491`
+  - dispatch id `AD_uV37vwg3wnog`
+  - worker job id `AJ_4P3den5qA2bT`
+- LiveKit plugin smoke check on VM passed:
+  - `python3 scripts/sarvam_livekit_smoke.py --check livekit-plugin --output json`
+  - `overall_status: pass`
+
+Note:
+- During SSH-run `curl` invocations, an intermittent local process kill (`exit 137`) was observed for `POST /api/voice/session`. Backend and worker logs still confirm successful request handling and dispatch on the same validation window.

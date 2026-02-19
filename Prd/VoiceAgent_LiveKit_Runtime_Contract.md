@@ -55,12 +55,21 @@ Required event families (OpenAI-compatible shape):
 - `error`
 - `agent.state_changed`
 - `user.state_changed`
+- Worker diagnostics (LiveKit-specific, optional but expected in this repo):
+  - `livekit.room.connected`
+  - `livekit.participant.connected`
+  - `livekit.participant.disconnected`
+  - `livekit.track.subscribed`
+  - `livekit.stt.pipeline.ready`
+  - `livekit.stt.transcript.partial`
+  - `livekit.stt.transcript.final`
 
 Notes:
 - Adapter stamps `_provider: "livekit_agent_adapter"` on all worker-emitted events.
 - Response events include a stable `response.id` when available.
 - `session.updated.session.worker_turn_control` is always `"worker"` for this runtime.
 - Browser local STT is optional fallback only (`browser_local_stt_enabled` in session payload).
+- Browser includes a worker-transcript watchdog (`12000ms`) in LiveKit worker-turn mode. If no worker transcript finalization events are received while awaiting user speech, browser enables local STT fallback and tags debug events with `livekit.local_stt_fallback_enabled`.
 
 ## Failure Behavior
 - If browser connects to LiveKit and no agent signal arrives before timeout (`LIVEKIT_AGENT_READY_TIMEOUT_MS`, default `25000`), browser emits `livekit.agent_unavailable` and stops the call.

@@ -65,6 +65,7 @@ Copy `.env.local` and replace placeholders:
 - `LIVEKIT_AGENT_READY_TIMEOUT_MS` (optional, default `25000`; browser wait window for agent readiness)
 - `LIVEKIT_BROWSER_LOCAL_STT_ENABLED` (optional, default `false`; keep browser STT disabled unless explicitly testing fallback mode)
 - `LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS` (optional, default `6000`; duplicate suppression window for LiveKit transcript handling)
+- LiveKit browser runtime includes an internal worker transcript watchdog (`12000ms`). When worker transcript finalization is missing while awaiting user speech, browser auto-enables local STT fallback for continuity and logs `livekit.local_stt_fallback_enabled`.
 - `LIVEKIT_WORKER_PORT` (optional, default `8091`; avoids conflict with other services using `8081`)
 - `OPENAI_STT_MODEL` (optional, default `gpt-4o-mini-transcribe`; worker-side STT model for LiveKit runtime)
 - `OPENAI_STT_LANGUAGE` (optional, default `en`; worker-side STT language hint)

@@ -15,7 +15,15 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, stt as lk_stt
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AutoSubscribe,
+    JobContext,
+    WorkerOptions,
+    cli,
+    stt as lk_stt,
+)
 from livekit.plugins import openai, sarvam, silero
 
 
@@ -167,6 +175,24 @@ async def _publish_event(ctx: JobContext, event: dict[str, Any]) -> None:
         await ctx.room.local_participant.publish_data(payload, topic=EVENTS_TOPIC)
     except Exception:
         return
+
+
+def _extract_track_source(value: Any) -> str | None:
+    if value is None:
+        return None
+    source = getattr(value, "source", None)
+    if source is None:
+        return None
+    return str(source)
+
+
+def _extract_track_kind(value: Any) -> str | None:
+    if value is None:
+        return None
+    kind = getattr(value, "kind", None)
+    if kind is None:
+        return None
+    return str(kind)
 
 
 def _coerce_bytes(value: Any) -> bytes | None:
@@ -447,6 +473,17 @@ class LivekitControlAdapter:
         if not transcript:
             return
 
+        await _publish_event(
+            self._ctx,
+            {
+                "type": "livekit.stt.transcript.final" if is_final else "livekit.stt.transcript.partial",
+                "transcript_preview": transcript[:120],
+                "transcript_chars": len(transcript),
+                "language": getattr(event, "language", None),
+                "speaker_id": getattr(event, "speaker_id", None),
+            },
+        )
+
         if is_final:
             blocked, reason = self._is_duplicate_user_transcript(transcript)
             if blocked:
@@ -632,7 +669,14 @@ class LivekitControlAdapter:
 
 
 async def entrypoint(ctx: JobContext) -> None:
-    await ctx.connect()
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    await _publish_event(
+        ctx,
+        {
+            "type": "livekit.room.connected",
+            "auto_subscribe": "audio_only",
+        },
+    )
 
     metadata = parse_session_metadata(getattr(ctx.room, "metadata", None))
     instructions = metadata.instructions
@@ -769,6 +813,17 @@ async def entrypoint(ctx: JobContext) -> None:
                 },
             },
         )
+    else:
+        await _publish_event(
+            ctx,
+            {
+                "type": "livekit.stt.pipeline.ready",
+                "turn_detection": turn_detection_mode,
+                "stt_streaming_supported": stt_streaming_supported,
+                "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
+                "vad_enabled": vad_backend is not None,
+            },
+        )
 
     async def _handle_incoming_control(*args: Any, **kwargs: Any) -> None:
         text, topic, sender = _extract_control_message(*args, **kwargs)
@@ -808,8 +863,67 @@ async def entrypoint(ctx: JobContext) -> None:
     def _mark_stop(*_args: Any, **_kwargs: Any) -> None:
         stop_event.set()
 
+    def _on_track_subscribed(*args: Any, **kwargs: Any) -> None:
+        values = list(args) + list(kwargs.values())
+        participant_identity = None
+        track_source = None
+        track_kind = None
+        for value in values:
+            if participant_identity is None:
+                participant_identity = _extract_identity(value)
+            if track_source is None:
+                track_source = _extract_track_source(value)
+            if track_kind is None:
+                track_kind = _extract_track_kind(value)
+        asyncio.create_task(
+            _publish_event(
+                ctx,
+                {
+                    "type": "livekit.track.subscribed",
+                    "participant_identity": participant_identity,
+                    "track_source": track_source,
+                    "track_kind": track_kind,
+                },
+            )
+        )
+
+    def _on_participant_connected(*args: Any, **kwargs: Any) -> None:
+        participant_identity = None
+        for value in list(args) + list(kwargs.values()):
+            participant_identity = _extract_identity(value)
+            if participant_identity:
+                break
+        asyncio.create_task(
+            _publish_event(
+                ctx,
+                {
+                    "type": "livekit.participant.connected",
+                    "participant_identity": participant_identity,
+                },
+            )
+        )
+
+    def _on_participant_disconnected(*args: Any, **kwargs: Any) -> None:
+        participant_identity = None
+        for value in list(args) + list(kwargs.values()):
+            participant_identity = _extract_identity(value)
+            if participant_identity:
+                break
+        asyncio.create_task(
+            _publish_event(
+                ctx,
+                {
+                    "type": "livekit.participant.disconnected",
+                    "participant_identity": participant_identity,
+                },
+            )
+        )
+
     _register_room_handler(ctx.room, "data_received", _spawn_control_handler)
     _register_room_handler(ctx.room, "data_packet_received", _spawn_control_handler)
+    _register_room_handler(ctx.room, "track_subscribed", _on_track_subscribed)
+    _register_room_handler(ctx.room, "participant_connected", _on_participant_connected)
+    _register_room_handler(ctx.room, "participant_disconnected", _on_participant_disconnected)
     _register_room_handler(ctx.room, "disconnected", _mark_stop)
 
     await session.start(

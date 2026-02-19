@@ -530,6 +530,7 @@ export function renderDemoPage() {
     const BARGE_IN_CANCEL_COOLDOWN_MS = 500;
     const DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 2500;
     const LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS = 6000;
+    const LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS = 12000;
     const ASSISTANT_ECHO_WINDOW_MS = 2200;
     const SHORT_TRANSCRIPT_MAX_CHARS = 8;
     const SHORT_TRANSCRIPT_MAX_TOKENS = 1;
@@ -569,6 +570,10 @@ export function renderDemoPage() {
       livekitWorkerOwnsTurns: false,
       livekitBrowserLocalSttEnabled: false,
       livekitDuplicateTranscriptCooldownMs: LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS,
+      livekitWorkerTranscriptWatchdogTimer: null,
+      livekitWorkerTranscriptLastAtMs: 0,
+      livekitLocalSttFallbackActive: false,
+      livekitLocalSttFallbackReason: null,
       lastTurnKey: null,
       initialGreetingSent: false,
       turnState: TURN_STATES.CALL_ENDED,
@@ -735,6 +740,110 @@ export function renderDemoPage() {
       }
     }
 
+    function clearLivekitWorkerTranscriptWatchdog(reason = null) {
+      if (state.livekitWorkerTranscriptWatchdogTimer) {
+        clearTimeout(state.livekitWorkerTranscriptWatchdogTimer);
+        state.livekitWorkerTranscriptWatchdogTimer = null;
+        if (reason) {
+          pushDebugEvent(
+            'livekit.worker_transcript_watchdog.cleared',
+            { reason },
+            { category: 'realtime' }
+          );
+        }
+      }
+    }
+
+    function shouldUseLivekitWorkerTranscriptWatchdog() {
+      return (
+        state.phase === PHASES.LIVE &&
+        isLivekitWorkerTurnManaged() &&
+        !state.livekitBrowserLocalSttEnabled
+      );
+    }
+
+    function maybeStartLivekitLocalSttFallback(reason) {
+      if (state.callModelProvider !== 'livekit') {
+        return false;
+      }
+      if (state.speechRecognizer) {
+        return false;
+      }
+      const fallbackReason = String(reason || 'worker_transcript_timeout');
+      pushDebugEvent(
+        'livekit.local_stt_fallback_enabled',
+        { reason: fallbackReason },
+        { category: 'realtime', level: 'warn' }
+      );
+      const started = startLocalSpeechRecognitionForLivekit('worker_fallback:' + fallbackReason);
+      if (!started) {
+        state.livekitLocalSttFallbackActive = false;
+        state.livekitLocalSttFallbackReason = null;
+        return false;
+      }
+      state.livekitLocalSttFallbackActive = true;
+      state.livekitLocalSttFallbackReason = fallbackReason;
+      return true;
+    }
+
+    function scheduleLivekitWorkerTranscriptWatchdog(source = 'unknown') {
+      if (!shouldUseLivekitWorkerTranscriptWatchdog()) {
+        return false;
+      }
+      clearLivekitWorkerTranscriptWatchdog(null);
+      pushDebugEvent(
+        'livekit.worker_transcript_watchdog.started',
+        {
+          source,
+          timeout_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS
+        },
+        { category: 'realtime' }
+      );
+      state.livekitWorkerTranscriptWatchdogTimer = setTimeout(() => {
+        state.livekitWorkerTranscriptWatchdogTimer = null;
+        if (!shouldUseLivekitWorkerTranscriptWatchdog()) {
+          return;
+        }
+        if (state.turnState !== TURN_STATES.AWAITING_USER_SPEECH) {
+          return;
+        }
+        const elapsedSinceWorkerTranscriptMs = state.livekitWorkerTranscriptLastAtMs > 0
+          ? Date.now() - state.livekitWorkerTranscriptLastAtMs
+          : null;
+        pushDebugEvent(
+          'livekit.worker_transcript_watchdog.timeout',
+          {
+            source,
+            timeout_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS,
+            elapsed_since_worker_transcript_ms: elapsedSinceWorkerTranscriptMs
+          },
+          { category: 'realtime', level: 'warn' }
+        );
+        maybeStartLivekitLocalSttFallback('worker_transcript_timeout');
+      }, LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS);
+      return true;
+    }
+
+    function noteWorkerTranscriptObserved(source = 'unknown') {
+      state.livekitWorkerTranscriptLastAtMs = Date.now();
+      if (state.livekitLocalSttFallbackActive && state.speechRecognizer) {
+        pushDebugEvent(
+          'livekit.local_stt_fallback_recovered',
+          {
+            source,
+            reason: state.livekitLocalSttFallbackReason || 'worker_transcript_resumed'
+          },
+          { category: 'realtime' }
+        );
+        stopLocalSpeechRecognition();
+        state.livekitLocalSttFallbackActive = false;
+        state.livekitLocalSttFallbackReason = null;
+      }
+      if (state.turnState === TURN_STATES.AWAITING_USER_SPEECH) {
+        scheduleLivekitWorkerTranscriptWatchdog('worker_transcript_observed:' + source);
+      }
+    }
+
     function classifyLivekitFailureReason(reason) {
       const normalized = String(reason || '').trim().toLowerCase();
       if (!normalized) {
@@ -852,6 +961,11 @@ export function renderDemoPage() {
         return;
       }
       state.turnState = nextState;
+      if (nextState === TURN_STATES.AWAITING_USER_SPEECH) {
+        scheduleLivekitWorkerTranscriptWatchdog('turn_state:' + String(reason || 'unknown'));
+      } else {
+        clearLivekitWorkerTranscriptWatchdog('turn_state_exit:' + String(nextState));
+      }
       pushDebugEvent(
         'turn.state_changed',
         {
@@ -1486,6 +1600,7 @@ export function renderDemoPage() {
 
     function clearForNextCall() {
       clearLivekitAgentReadyTimer(true);
+      clearLivekitWorkerTranscriptWatchdog('reset_for_new_call');
       state.callId = null;
       state.callScenarioId = null;
       state.callAgentMode = null;
@@ -1513,6 +1628,9 @@ export function renderDemoPage() {
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitLocalSttFallbackActive = false;
+      state.livekitLocalSttFallbackReason = null;
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
       state.livekitFailureReason = null;
@@ -1687,6 +1805,10 @@ export function renderDemoPage() {
         turn_state: state.turnState,
         pending_assistant_reason: state.pendingAssistantReason || null
       };
+      if (event.type === 'user.state_changed' || event.type === 'agent.state_changed') {
+        details.old_state = event.old_state || null;
+        details.new_state = event.new_state || null;
+      }
       if (typeof event.transcript === 'string' && event.transcript.trim()) {
         details.transcript_preview = event.transcript.trim().slice(0, 120);
       }
@@ -1786,6 +1908,14 @@ export function renderDemoPage() {
         return;
       }
 
+      if (event.type === 'user.state_changed') {
+        const nextState = String(event.new_state || '').trim().toLowerCase();
+        if (isLivekitWorkerTurnManaged() && state.turnState === TURN_STATES.AWAITING_USER_SPEECH) {
+          scheduleLivekitWorkerTranscriptWatchdog('user_state:' + (nextState || 'unknown'));
+        }
+        return;
+      }
+
       if (event.type === 'response.created') {
         const hasPendingReason = Boolean(state.pendingAssistantReason);
         const allowWorkerManagedUnpromptedResponse =
@@ -1835,6 +1965,10 @@ export function renderDemoPage() {
           return;
         }
 
+        if (isLivekitWorkerTurnManaged() || String(event.provider || '').trim() === 'livekit_worker_stt') {
+          noteWorkerTranscriptObserved('conversation.item.input_audio_transcription.completed');
+        }
+
         const acceptance = shouldAcceptUserTranscript(transcript);
         if (!acceptance.accepted) {
           pushDebugEvent(
@@ -1871,6 +2005,13 @@ export function renderDemoPage() {
           },
           { category: 'turns' }
         );
+        return;
+      }
+
+      if (event.type === 'livekit.stt.transcript.partial' || event.type === 'livekit.stt.transcript.final') {
+        if (String(event.type || '').endsWith('.final')) {
+          noteWorkerTranscriptObserved(event.type);
+        }
         return;
       }
 
@@ -1982,6 +2123,8 @@ export function renderDemoPage() {
 
     function stopLocalSpeechRecognition() {
       if (!state.speechRecognizer) {
+        state.livekitLocalSttFallbackActive = false;
+        state.livekitLocalSttFallbackReason = null;
         return;
       }
       try {
@@ -1991,6 +2134,8 @@ export function renderDemoPage() {
         state.speechRecognizer.stop();
       } catch {}
       state.speechRecognizer = null;
+      state.livekitLocalSttFallbackActive = false;
+      state.livekitLocalSttFallbackReason = null;
     }
 
     function attachRemoteAudioDebugHandlers(provider) {
@@ -2017,14 +2162,18 @@ export function renderDemoPage() {
       };
     }
 
-    function startLocalSpeechRecognitionForLivekit() {
+    function startLocalSpeechRecognitionForLivekit(source = 'manual') {
       stopLocalSpeechRecognition();
 
       const SpeechRecognitionCtor =
         (typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
       if (!SpeechRecognitionCtor) {
-        pushDebugEvent('livekit.local_stt_unavailable', null, { category: 'realtime' });
-        return;
+        pushDebugEvent(
+          'livekit.local_stt_unavailable',
+          { source },
+          { category: 'realtime' }
+        );
+        return false;
       }
 
       const recognizer = new SpeechRecognitionCtor();
@@ -2099,13 +2248,19 @@ export function renderDemoPage() {
       try {
         recognizer.start();
         state.speechRecognizer = recognizer;
-        pushDebugEvent('livekit.local_stt_started', null, { category: 'realtime' });
+        pushDebugEvent(
+          'livekit.local_stt_started',
+          { source },
+          { category: 'realtime' }
+        );
+        return true;
       } catch (error) {
         pushDebugEvent(
           'livekit.local_stt_start_failed',
-          { message: String(error?.message || error) },
+          { source, message: String(error?.message || error) },
           { category: 'realtime', level: 'warn' }
         );
+        return false;
       }
     }
 
@@ -2294,7 +2449,8 @@ export function renderDemoPage() {
         {
           worker_turn_control: state.livekitWorkerOwnsTurns,
           browser_local_stt_enabled: state.livekitBrowserLocalSttEnabled,
-          duplicate_transcript_cooldown_ms: effectiveDuplicateTranscriptCooldownMs()
+          duplicate_transcript_cooldown_ms: effectiveDuplicateTranscriptCooldownMs(),
+          worker_transcript_watchdog_ms: LIVEKIT_WORKER_TRANSCRIPT_WATCHDOG_MS
         },
         { category: 'realtime' }
       );
@@ -2398,7 +2554,7 @@ export function renderDemoPage() {
       state.controlChannel = createLivekitControlChannel(room);
       maybeSendInitialGreetingAfterLivekitReady('control_channel_ready');
       if (state.livekitBrowserLocalSttEnabled) {
-        startLocalSpeechRecognitionForLivekit();
+        startLocalSpeechRecognitionForLivekit('config_enabled');
       } else {
         pushDebugEvent('livekit.local_stt_disabled', null, { category: 'realtime' });
       }
@@ -2442,6 +2598,7 @@ export function renderDemoPage() {
     async function cleanupRealtime() {
       pushDebugEvent('realtime.cleanup.start', null, { category: 'lifecycle' });
       clearLivekitAgentReadyTimer(true);
+      clearLivekitWorkerTranscriptWatchdog('cleanup');
       stopLocalSpeechRecognition();
       if (state.controlChannel && state.controlChannel !== state.dc) {
         try {
@@ -2493,6 +2650,9 @@ export function renderDemoPage() {
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitLocalSttFallbackActive = false;
+      state.livekitLocalSttFallbackReason = null;
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
       state.livekitFailureReason = null;
@@ -2566,7 +2726,11 @@ export function renderDemoPage() {
       state.livekitWorkerOwnsTurns = false;
       state.livekitBrowserLocalSttEnabled = false;
       state.livekitDuplicateTranscriptCooldownMs = LIVEKIT_DUPLICATE_USER_TRANSCRIPT_COOLDOWN_MS;
+      state.livekitWorkerTranscriptLastAtMs = 0;
+      state.livekitLocalSttFallbackActive = false;
+      state.livekitLocalSttFallbackReason = null;
       clearLivekitAgentReadyTimer(true);
+      clearLivekitWorkerTranscriptWatchdog('call_start_requested');
       state.livekitAgentReadyReceived = false;
       state.livekitExpectedRoomName = null;
       state.livekitFailureReason = null;
