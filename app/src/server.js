@@ -154,14 +154,21 @@ function modelAvailability(model) {
     if (!speakerCompatibility.compatible) {
       return { available: false, reason: speakerCompatibility.reason };
     }
-    if (config.livekitSttProvider !== 'deepgram' && config.livekitSttProvider !== 'openai') {
-      return { available: false, reason: 'LIVEKIT_STT_PROVIDER must be "deepgram" or "openai"' };
+    if (
+      config.livekitSttProvider !== 'deepgram' &&
+      config.livekitSttProvider !== 'openai' &&
+      config.livekitSttProvider !== 'sarvam'
+    ) {
+      return { available: false, reason: 'LIVEKIT_STT_PROVIDER must be "deepgram", "openai", or "sarvam"' };
     }
     if (config.livekitSttProvider === 'deepgram' && !config.deepgramConfigured) {
       return { available: false, reason: 'DEEPGRAM_API_KEY is missing or placeholder' };
     }
     if (config.livekitSttProvider === 'openai' && !config.openaiConfigured) {
       return { available: false, reason: 'OPENAI_API_KEY is missing or placeholder' };
+    }
+    if (config.livekitSttProvider === 'sarvam' && !config.sarvamApiConfigured) {
+      return { available: false, reason: 'SARVAM_API_KEY is missing or placeholder' };
     }
     return { available: true, reason: null };
   }

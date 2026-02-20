@@ -2763,6 +2763,7 @@ export function renderDemoPage(options = {}) {
       const livekitModule = await import('https://cdn.jsdelivr.net/npm/livekit-client@2.15.2/+esm');
       const Room = livekitModule.Room;
       const RoomEvent = livekitModule.RoomEvent;
+      const Track = livekitModule.Track;
       if (!Room || !RoomEvent) {
         throw new Error('LiveKit client module failed to load');
       }
@@ -2908,7 +2909,9 @@ export function renderDemoPage(options = {}) {
         state.livekitMicTrackCleanup();
       }
       state.livekitMicTrackCleanup = attachLivekitMicTrackDebugHandlers(localAudioTrack);
-      await room.localParticipant.publishTrack(localAudioTrack);
+      await room.localParticipant.publishTrack(localAudioTrack, {
+        source: Track?.Source?.Microphone ?? 'microphone',
+      });
       pushDebugEvent(
         'livekit.mic_track.published',
         describeMicTrack(localAudioTrack, 'publish_track'),

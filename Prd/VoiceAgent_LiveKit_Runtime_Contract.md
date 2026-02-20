@@ -61,6 +61,7 @@ Required event families (OpenAI-compatible shape):
   - `livekit.participant.disconnected`
   - `livekit.track.subscribed`
   - `livekit.stt.pipeline.ready`
+  - `livekit.stt.trace.stage` (optional, when `LIVEKIT_STT_TRACE_ENABLED=true`)
   - `livekit.stt.transcript.partial`
   - `livekit.stt.transcript.final`
 

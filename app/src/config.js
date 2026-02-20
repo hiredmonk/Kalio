@@ -51,12 +51,16 @@ const cfg = {
   livekitBrowserLocalSttEnabled: toBool(process.env.LIVEKIT_BROWSER_LOCAL_STT_ENABLED, false),
   livekitDisableBrowserLocalSttFallback: toBool(process.env.LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK, true),
   livekitDuplicateTranscriptCooldownMs: toInt(process.env.LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS, 6_000),
-  livekitSttProvider: String(process.env.LIVEKIT_STT_PROVIDER || 'deepgram')
+  livekitSttProvider: String(process.env.LIVEKIT_STT_PROVIDER || 'sarvam')
     .trim()
-    .toLowerCase() || 'deepgram',
+    .toLowerCase() || 'sarvam',
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   deepgramSttModel: process.env.DEEPGRAM_STT_MODEL || 'nova-3',
   deepgramSttLanguage: process.env.DEEPGRAM_STT_LANGUAGE || 'multi',
+  sarvamApiKey: process.env.SARVAM_API_KEY || '',
+  sarvamSttModel: process.env.SARVAM_STT_MODEL || 'saaras:v3',
+  sarvamSttMode: process.env.SARVAM_STT_MODE || 'codemix',
+  sarvamSttLanguage: process.env.SARVAM_STT_LANGUAGE || 'en-IN',
 
   sarvamTtsModel: process.env.SARVAM_TTS_MODEL || 'bulbul:v3',
   sarvamSpeaker: process.env.SARVAM_SPEAKER || 'shubh',
@@ -95,6 +99,7 @@ cfg.supabaseConfigured = !isPlaceholder(cfg.supabaseUrl) && !isPlaceholder(cfg.s
 cfg.livekitConfigured =
   !isPlaceholder(cfg.livekitUrl) && !isPlaceholder(cfg.livekitApiKey) && !isPlaceholder(cfg.livekitApiSecret);
 cfg.sarvamConfigured = !isPlaceholder(cfg.sarvamTtsModel) && !isPlaceholder(cfg.sarvamSpeaker);
+cfg.sarvamApiConfigured = !isPlaceholder(cfg.sarvamApiKey);
 cfg.deepgramConfigured = !isPlaceholder(cfg.deepgramApiKey);
 
 export const config = cfg;

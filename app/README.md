@@ -53,6 +53,7 @@ Copy `.env.local` and replace placeholders:
 - `OPENAI_API_KEY`
 - `OPENAI_REALTIME_MODEL` (optional, default `gpt-realtime-mini`; browser OpenAI Realtime/WebRTC model)
 - `OPENAI_LLM_MODEL` (optional, default `gpt-4o-mini`; LiveKit worker reasoning model, must be a chat model)
+- LiveKit worker prefers `openai.responses.LLM` when available and falls back to `openai.LLM` for compatibility.
 - `DEMO_MODEL_DEFAULT_ID` (optional, default `openai_realtime_mini`)
 - `ENABLE_LIVEKIT_MODEL` (optional, default `true`)
 - `LIVEKIT_URL`
@@ -66,8 +67,18 @@ Copy `.env.local` and replace placeholders:
 - `LIVEKIT_BROWSER_LOCAL_STT_ENABLED` (optional, default `false`; keep browser STT disabled unless explicitly testing fallback mode)
 - `LIVEKIT_DISABLE_BROWSER_LOCAL_STT_FALLBACK` (optional, default `true`; blocks browser local-STT auto-fallback so worker STT failures are visible)
 - `LIVEKIT_DUPLICATE_TRANSCRIPT_COOLDOWN_MS` (optional, default `6000`; duplicate suppression window for LiveKit transcript handling)
+- `LIVEKIT_STT_TRACE_ENABLED` (optional, default `false`; enables worker-side transcript pipeline trace events + logs)
+- `LIVEKIT_STT_TRACE_SAMPLE_MS` (optional, default `1000`; sampling interval for high-frequency STT trace markers)
+- `LIVEKIT_STT_TRACE_PREVIEW_CHARS` (optional, default `80`; max transcript preview chars in worker trace logs)
+- `LIVEKIT_STT_DEBUG_WAV_ENABLED` (optional, default `false`; writes one short inbound mic WAV per call to `/tmp` for format/energy debugging)
+- `LIVEKIT_STT_DEBUG_WAV_SECONDS` (optional, default `3`; capture duration for debug WAVs)
+- `KALLIO_LIVEKIT_LOG_LEVEL` (optional, default `INFO`; worker stdout/stderr log level)
 - LiveKit browser runtime includes an internal worker transcript watchdog (`12000ms`, first listen window `20000ms`) and uplink diagnostics sampler (`1500ms`).
-- `LIVEKIT_STT_PROVIDER` (optional, default `deepgram`; supported: `deepgram`, `openai`)
+- `LIVEKIT_STT_PROVIDER` (optional, default `sarvam`; supported: `sarvam`, `deepgram`, `openai`)
+- `SARVAM_API_KEY` (required for Sarvam TTS + STT runtime)
+- `SARVAM_STT_MODEL` (optional, default `saaras:v3`; used when `LIVEKIT_STT_PROVIDER=sarvam`)
+- `SARVAM_STT_MODE` (optional, default `codemix`; used when `LIVEKIT_STT_PROVIDER=sarvam`)
+- `SARVAM_STT_LANGUAGE` (optional, default `en-IN`; used when `LIVEKIT_STT_PROVIDER=sarvam`)
 - `DEEPGRAM_API_KEY` (required when `LIVEKIT_STT_PROVIDER=deepgram`)
 - `DEEPGRAM_STT_MODEL` (optional, default `nova-3`)
 - `DEEPGRAM_STT_LANGUAGE` (optional, default `multi`)
