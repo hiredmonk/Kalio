@@ -256,3 +256,93 @@ Reference room: `kallio-demo-flat_outbound-224deba6`
 - The issue is not browser microphone capture or WebRTC uplink.
 - The failing segment is worker-side transcript production/propagation before fallback engages.
 - New telemetry now clearly isolates this boundary and confirms fallback is only masking the worker transcript gap.
+
+---
+
+## Hotfix Addendum - StreamAdapter + VAD Turn Detection Fix (Take 2)
+
+Date: 2026-02-20
+Environment: `https://kallio.clawflip.shop/demo`
+
+### Symptom (unchanged from previous addendum)
+- Agent greeting plays correctly (TTS works).
+- Microphone audio IS being sent (uplink bytes increasing).
+- VAD IS detecting user presence (`user.state_changed: listening -> away`).
+- **Zero** `livekit.stt.transcript.partial` or `.final` events from the worker.
+- Watchdog fires `worker_transcript_missing_during_listening` after 20s timeout.
+
+### What was tried previously (Take 1) and why it was wrong
+
+**Take 1 hypothesis:** "AgentSession auto-wraps non-streaming STT backends with StreamAdapter internally, so the manual `StreamAdapter` wrapping is redundant and possibly causing a double-VAD conflict."
+
+**Take 1 fix:** Removed the `lk_stt.StreamAdapter(...)` wrapping and passed the raw non-streaming STT backend directly to `AgentSession(stt=...)`. Set `stt_stream_adapter_enabled: False` in all diagnostics. Updated info event to say "AgentSession will auto-wrap with VAD."
+
+**Why Take 1 was wrong:** Per livekit-agents 1.4.x behavior, `AgentSession` does **not** auto-wrap non-streaming STT backends with `StreamAdapter`. Without `StreamAdapter`, the non-streaming backend (e.g., OpenAI `gpt-4o-mini-transcribe`) never receives VAD-gated audio chunks and never produces transcripts. The framework only auto-wraps in `FallbackAdapter` scenarios, not in the standard `AgentSession` path.
+
+**Evidence:** After deploying Take 1, the exact same telemetry pattern persisted — zero transcript events, same watchdog firing, same failure mode. No change in behavior whatsoever.
+
+### Root cause (revised, Take 2)
+
+The original code before Take 1 **did correctly wrap** with `StreamAdapter`:
+```python
+stt_backend = lk_stt.StreamAdapter(stt=raw_stt_backend, vad=vad_backend)
+```
+
+But it then checked streaming support on the **wrapped** backend:
+```python
+stt_streaming_supported = _stt_supports_streaming(stt_backend)  # Returns True
+turn_detection_mode = "stt" if stt_streaming_supported else "vad"  # Sets "stt"
+```
+
+`StreamAdapter` reports `capabilities.streaming = True` (it IS a streaming adapter). So `turn_detection_mode` was set to `"stt"`. But STT-mode turn detection expects **real-time phrase endpointing signals** (like Deepgram's streaming endpoint markers). `StreamAdapter` only emits a single `FINAL_TRANSCRIPT` after VAD detects silence — it does not emit the continuous endpointing cues that STT-mode turn detection needs to progress turns.
+
+Result: turns never progressed because STT-mode was waiting for endpointing signals that never arrived.
+
+### Fix (Take 2)
+
+**Restore StreamAdapter wrapping, but force `turn_detection="vad"` for non-streaming STT backends.**
+
+The key insight: check streaming support on the **raw** (unwrapped) backend, then wrap, then use that check for turn detection mode.
+
+Changes in `app/agent/livekit_worker.py`:
+
+1. **StreamAdapter wrapping restored:**
+```python
+raw_stt_backend = stt_backend
+raw_stt_streaming_supported = _stt_supports_streaming(raw_stt_backend)
+vad_backend = silero.VAD.load()
+if raw_stt_backend is not None and not raw_stt_streaming_supported:
+    stt_backend = lk_stt.StreamAdapter(stt=raw_stt_backend, vad=vad_backend)
+turn_detection_mode = "stt" if raw_stt_streaming_supported else "vad"
+```
+
+2. **Diagnostic events updated** to reflect actual state:
+   - `stt_backend_effective` now shows the wrapped backend name (e.g., `StreamAdapter`)
+   - `stt_streaming_supported` reflects the wrapped backend's capabilities
+   - `stt_stream_adapter_enabled` is computed dynamically: `raw_stt_backend is not None and not raw_stt_streaming_supported`
+   - Info event reason code changed to `stt_stream_adapter_enabled`
+
+### Decision table for future reference
+
+| STT provider | `_stt_supports_streaming()` | StreamAdapter? | Turn detection | Example |
+|---|---|---|---|---|
+| Deepgram nova-3 | `True` (native streaming) | No | `"stt"` | Real-time endpointing works |
+| OpenAI gpt-4o-mini-transcribe | `False` (batch API) | Yes, with VAD | `"vad"` | VAD gates audio, adapter batches |
+| Any future streaming STT | `True` | No | `"stt"` | Native streaming path |
+
+### Key lesson for future debugging
+- `StreamAdapter` makes a non-streaming STT **appear** streaming to the framework (`capabilities.streaming = True`), but it does NOT provide real-time endpointing. Always use `"vad"` turn detection with `StreamAdapter`.
+- The "double VAD" concern (passing same VAD to both StreamAdapter and AgentSession) is a non-issue — LiveKit docs explicitly show this pattern.
+- When diagnosing "no transcripts" issues, check both: (a) whether audio reaches the STT backend at all (StreamAdapter wrapping), AND (b) whether turn detection mode is compatible with the STT backend's actual capabilities.
+
+### Deployment
+- Code synced to VM:
+  - `rsync -az --exclude='.env.local' --exclude='.env.*' app/ ubuntu@141.148.218.107:/home/ubuntu/Kallio/app/`
+- `kallio-livekit-worker` restarted and verified active (livekit-agents 1.4.2)
+
+### Verification targets
+- `livekit.stt.transcript.final` events appear after user speech
+- Turn progresses `awaiting_user_speech` -> `assistant_responding`
+- No `worker_transcript_missing_during_listening` watchdog warning
+- Worker logs show STT API calls being made
+- `session.updated` event shows `stt_stream_adapter_enabled: true` and `turn_detection: vad`

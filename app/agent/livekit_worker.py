@@ -942,16 +942,16 @@ async def entrypoint(ctx: JobContext) -> None:
         )
         return
 
-    enable_vad_fallback = _env_bool("LIVEKIT_ENABLE_VAD_FALLBACK", False)
     raw_stt_backend = stt_backend
     raw_stt_streaming_supported = _stt_supports_streaming(raw_stt_backend)
-    should_wrap_stt_stream = raw_stt_backend is not None and not raw_stt_streaming_supported
-    should_enable_vad = enable_vad_fallback or raw_stt_backend is None or should_wrap_stt_stream
-    vad_backend = silero.VAD.load() if should_enable_vad else None
-    if should_wrap_stt_stream and vad_backend is not None:
+    # Always load VAD — needed for turn detection, interruption handling, and StreamAdapter.
+    vad_backend = silero.VAD.load()
+    # Wrap non-streaming STT with StreamAdapter so VAD-gated audio chunks reach the batch API.
+    # StreamAdapter reports capabilities.streaming=True, but does NOT provide real-time endpointing,
+    # so always use "vad" turn detection for non-streaming backends.
+    if raw_stt_backend is not None and not raw_stt_streaming_supported:
         stt_backend = lk_stt.StreamAdapter(stt=raw_stt_backend, vad=vad_backend)
-    stt_streaming_supported = _stt_supports_streaming(stt_backend)
-    turn_detection_mode = "stt" if stt_backend is not None and stt_streaming_supported else "vad"
+    turn_detection_mode = "stt" if raw_stt_streaming_supported else "vad"
     if "realtime" in openai_llm_model.lower():
         await _publish_event(
             ctx,
@@ -1007,8 +1007,8 @@ async def entrypoint(ctx: JobContext) -> None:
                 "stt_backend_raw": _backend_name(raw_stt_backend),
                 "stt_backend_effective": _backend_name(stt_backend),
                 "stt_raw_streaming_supported": raw_stt_streaming_supported,
-                "stt_streaming_supported": stt_streaming_supported,
-                "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
+                "stt_streaming_supported": _stt_supports_streaming(stt_backend),
+                "stt_stream_adapter_enabled": raw_stt_backend is not None and not raw_stt_streaming_supported,
                 "turn_detection": turn_detection_mode,
                 "vad_enabled": vad_backend is not None,
                 "stt_no_transcript_timeout_ms": stt_listening_timeout_ms,
@@ -1025,13 +1025,13 @@ async def entrypoint(ctx: JobContext) -> None:
                 },
             },
         )
-    if should_wrap_stt_stream and vad_backend is not None:
+    if raw_stt_backend is not None and not raw_stt_streaming_supported:
         await _publish_event(
             ctx,
             {
-                "type": "warning",
-                "warning": {
-                    "message": "worker STT backend is non-streaming; wrapping with StreamAdapter using VAD",
+                "type": "info",
+                "info": {
+                    "message": "worker STT backend is non-streaming; wrapped with StreamAdapter + VAD turn detection",
                     "reason_code": "stt_stream_adapter_enabled",
                 },
             },
@@ -1044,8 +1044,8 @@ async def entrypoint(ctx: JobContext) -> None:
             "stt_provider_effective": stt_provider_effective,
             "stt_provider_issue": stt_provider_issue,
             "turn_detection": turn_detection_mode,
-            "stt_streaming_supported": stt_streaming_supported,
-            "stt_stream_adapter_enabled": should_wrap_stt_stream and vad_backend is not None,
+            "stt_streaming_supported": _stt_supports_streaming(stt_backend),
+            "stt_stream_adapter_enabled": raw_stt_backend is not None and not raw_stt_streaming_supported,
             "stt_backend_raw": _backend_name(raw_stt_backend),
             "stt_backend_effective": _backend_name(stt_backend),
             "openai_stt_model": openai_stt_model,
