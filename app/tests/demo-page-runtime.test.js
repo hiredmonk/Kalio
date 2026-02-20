@@ -76,6 +76,7 @@ class MockElement {
     this.value = '';
     this.listeners = new Map();
     this.classList = new MockClassList();
+    this.style = {};
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.srcObject = null;
@@ -134,7 +135,10 @@ function createDomEnvironment() {
     'scenario-hint',
     'remote-audio',
     'copy-debug-btn',
-    'debug-events'
+    'debug-events',
+    'sarvam-voice-picker',
+    'sarvam-model-select',
+    'sarvam-voice-select'
   ];
 
   const elements = new Map(ids.map((id) => [id, new MockElement(id)]));

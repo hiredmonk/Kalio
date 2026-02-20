@@ -480,6 +480,12 @@ export function renderDemoPage(options = {}) {
           <select id="model-select"></select>
           <div id="model-note" class="model-note"></div>
         </div>
+        <div id="sarvam-voice-picker" style="display:none">
+          <p class="mini-label">TTS Model</p>
+          <select id="sarvam-model-select"></select>
+          <p class="mini-label">Voice</p>
+          <select id="sarvam-voice-select"></select>
+        </div>
         <p class="mini-label">4 Quick Demo Buttons</p>
         <div id="scenario-grid" class="scenario-grid"></div>
       </section>
@@ -629,13 +635,18 @@ export function renderDemoPage(options = {}) {
       debugEvents: [],
       debugSeq: 0,
       logRows: [],
-      selectedLogCallId: null
+      selectedLogCallId: null,
+      sarvamTtsModel: 'bulbul:v3',
+      sarvamVoiceGender: 'Male'
     };
 
     const transcriptEl = document.getElementById('transcript');
     const scenarioGridEl = document.getElementById('scenario-grid');
     const modelSelectEl = document.getElementById('model-select');
     const modelNoteEl = document.getElementById('model-note');
+    const sarvamVoicePickerEl = document.getElementById('sarvam-voice-picker');
+    const sarvamModelSelectEl = document.getElementById('sarvam-model-select');
+    const sarvamVoiceSelectEl = document.getElementById('sarvam-voice-select');
     const statusTextEl = document.getElementById('status-text');
     const liveDotEl = document.getElementById('live-dot');
     const summaryGridEl = document.getElementById('summary-grid');
@@ -1551,6 +1562,30 @@ export function renderDemoPage(options = {}) {
         } else {
           modelNoteEl.textContent = current.unavailable_reason || 'Selected model is unavailable.';
         }
+      }
+
+      const ttsOptions = current && Array.isArray(current.sarvam_tts_options) ? current.sarvam_tts_options : null;
+      if (sarvamVoicePickerEl) {
+        sarvamVoicePickerEl.style.display = ttsOptions ? '' : 'none';
+      }
+      if (ttsOptions && sarvamModelSelectEl && sarvamVoiceSelectEl) {
+        sarvamModelSelectEl.disabled = locked;
+        sarvamModelSelectEl.innerHTML = ttsOptions
+          .map((opt) => {
+            const sel = opt.model === state.sarvamTtsModel ? ' selected' : '';
+            return '<option value="' + escapeHtml(opt.model) + '"' + sel + '>' + escapeHtml(opt.label) + '</option>';
+          })
+          .join('');
+
+        const selectedTtsOption = ttsOptions.find((o) => o.model === state.sarvamTtsModel) || ttsOptions[0];
+        const voices = selectedTtsOption ? selectedTtsOption.voices : [];
+        sarvamVoiceSelectEl.disabled = locked;
+        sarvamVoiceSelectEl.innerHTML = voices
+          .map((v) => {
+            const sel = v.label === state.sarvamVoiceGender ? ' selected' : '';
+            return '<option value="' + escapeHtml(v.label) + '"' + sel + '>' + escapeHtml(v.label) + '</option>';
+          })
+          .join('');
       }
     }
 
@@ -3143,14 +3178,23 @@ export function renderDemoPage(options = {}) {
       setStatus('Creating voice session...', false);
 
       try {
+        const sessionBody = {
+          scenario_id: scenario.id,
+          agent_mode: scenario.agent_mode,
+          model_id: model.id
+        };
+        if (model.id === 'livekit_sarvam_bulbul_v3' && Array.isArray(model.sarvam_tts_options)) {
+          const ttsOpt = model.sarvam_tts_options.find((o) => o.model === state.sarvamTtsModel) || model.sarvam_tts_options[0];
+          const voice = ttsOpt && Array.isArray(ttsOpt.voices)
+            ? (ttsOpt.voices.find((v) => v.label === state.sarvamVoiceGender) || ttsOpt.voices[0])
+            : null;
+          sessionBody.sarvam_tts_model = ttsOpt ? ttsOpt.model : state.sarvamTtsModel;
+          sessionBody.sarvam_speaker = voice ? voice.id : null;
+        }
         const res = await fetch('/api/voice/session', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            scenario_id: scenario.id,
-            agent_mode: scenario.agent_mode,
-            model_id: model.id
-          })
+          body: JSON.stringify(sessionBody)
         });
         pushDebugEvent('session.create.response', { ok: res.ok, status: res.status }, { category: 'lifecycle' });
 
@@ -3378,6 +3422,34 @@ export function renderDemoPage(options = {}) {
       renderControls();
       pushDebugEvent('model.selected', { model_id: state.selectedModelId }, { category: 'lifecycle' });
     });
+
+    if (sarvamModelSelectEl) {
+      sarvamModelSelectEl.addEventListener('change', () => {
+        if (isScenarioLocked()) {
+          return;
+        }
+        const nextModel = String(sarvamModelSelectEl.value || '').trim();
+        if (!nextModel) {
+          return;
+        }
+        state.sarvamTtsModel = nextModel;
+        state.sarvamVoiceGender = 'Male';
+        renderModels();
+      });
+    }
+
+    if (sarvamVoiceSelectEl) {
+      sarvamVoiceSelectEl.addEventListener('change', () => {
+        if (isScenarioLocked()) {
+          return;
+        }
+        const nextGender = String(sarvamVoiceSelectEl.value || '').trim();
+        if (!nextGender) {
+          return;
+        }
+        state.sarvamVoiceGender = nextGender;
+      });
+    }
 
     stopBtn.addEventListener('click', () => {
       stopDemoCall();

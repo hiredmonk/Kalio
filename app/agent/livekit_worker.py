@@ -1359,9 +1359,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     metadata = parse_session_metadata(getattr(ctx.room, "metadata", None))
     instructions = metadata.instructions
-    sarvam_model = _env("SARVAM_TTS_MODEL", "bulbul:v3")
-    sarvam_speaker = _env("SARVAM_SPEAKER", "shubh")
-    sarvam_language = _env("SARVAM_TARGET_LANGUAGE_CODE", "en-IN")
+    raw_metadata = json.loads(getattr(ctx.room, "metadata", None) or "{}")
+    tts_meta = raw_metadata.get("tts", {}) if isinstance(raw_metadata, dict) else {}
+    sarvam_model = tts_meta.get("model") or _env("SARVAM_TTS_MODEL", "bulbul:v3")
+    sarvam_speaker = tts_meta.get("speaker") or _env("SARVAM_SPEAKER", "shubh")
+    sarvam_language = tts_meta.get("target_language_code") or _env("SARVAM_TARGET_LANGUAGE_CODE", "en-IN")
 
     speaker_ok, speaker_error = _validate_sarvam_speaker(sarvam_model, sarvam_speaker)
     if not speaker_ok:

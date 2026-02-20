@@ -18,7 +18,25 @@ const MODEL_CATALOG = Object.freeze([
     provider: 'livekit',
     runtime_transport: 'web_webrtc',
     connection_type: 'livekit_webrtc',
-    tts_model: 'bulbul:v3'
+    tts_model: 'bulbul:v3',
+    sarvam_tts_options: Object.freeze([
+      Object.freeze({
+        model: 'bulbul:v3',
+        label: 'Bulbul v3',
+        voices: Object.freeze([
+          Object.freeze({ id: 'shubh', label: 'Male' }),
+          Object.freeze({ id: 'ritu', label: 'Female' })
+        ])
+      }),
+      Object.freeze({
+        model: 'bulbul:v2',
+        label: 'Bulbul v2',
+        voices: Object.freeze([
+          Object.freeze({ id: 'abhilash', label: 'Male' }),
+          Object.freeze({ id: 'anushka', label: 'Female' })
+        ])
+      })
+    ])
   })
 ]);
 

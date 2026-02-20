@@ -147,8 +147,9 @@ function modelAvailability(model) {
     if (!config.livekitConfigured) {
       return { available: false, reason: 'LIVEKIT_URL/LIVEKIT_API_KEY/LIVEKIT_API_SECRET are missing' };
     }
-    if (String(config.sarvamTtsModel).trim() !== 'bulbul:v3') {
-      return { available: false, reason: 'SARVAM_TTS_MODEL must be bulbul:v3 for this runtime' };
+    const validSarvamModels = ['bulbul:v2', 'bulbul:v3'];
+    if (!validSarvamModels.includes(String(config.sarvamTtsModel).trim())) {
+      return { available: false, reason: 'SARVAM_TTS_MODEL must be bulbul:v2 or bulbul:v3 for this runtime' };
     }
     const speakerCompatibility = validateSarvamSpeakerForModel(config.sarvamTtsModel, config.sarvamSpeaker);
     if (!speakerCompatibility.compatible) {
@@ -181,7 +182,7 @@ function buildModelListResponse() {
   const defaultModelId = resolveDefaultModelId(models);
   return models.map((model) => {
     const availability = modelAvailability(model);
-    return {
+    const entry = {
       id: model.id,
       label: model.label,
       provider: model.provider,
@@ -191,6 +192,10 @@ function buildModelListResponse() {
       available: availability.available,
       unavailable_reason: availability.reason
     };
+    if (model.sarvam_tts_options) {
+      entry.sarvam_tts_options = model.sarvam_tts_options;
+    }
+    return entry;
   });
 }
 
@@ -289,7 +294,9 @@ function createLivekitConnection({
   scenario,
   languageMode,
   instructions,
-  model
+  model,
+  sarvamTtsModelOverride,
+  sarvamSpeakerOverride
 }) {
   const roomName = `kallio-demo-${scenario.id}-${callId.slice(0, 8)}`;
   const participantIdentity = `web-${callId.slice(0, 12)}`;
@@ -312,8 +319,8 @@ function createLivekitConnection({
     },
     tts: {
       provider: 'sarvam',
-      model: config.sarvamTtsModel,
-      speaker: config.sarvamSpeaker,
+      model: sarvamTtsModelOverride || config.sarvamTtsModel,
+      speaker: sarvamSpeakerOverride || config.sarvamSpeaker,
       target_language_code: config.sarvamTargetLanguageCode
     },
     stt: {
@@ -521,12 +528,22 @@ async function createBrowserVoiceSession(body, logger, forcedModelId = null) {
   if (selectedModel.id === VOICE_MODEL_IDS.OPENAI_REALTIME_MINI) {
     connection = await createOpenAiConnection({ instructions });
   } else if (selectedModel.id === VOICE_MODEL_IDS.LIVEKIT_SARVAM_BULBUL_V3) {
+    const sarvamTtsModelOverride = String(body?.sarvam_tts_model || '').trim() || null;
+    const sarvamSpeakerOverride = String(body?.sarvam_speaker || '').trim() || null;
+    if (sarvamTtsModelOverride && sarvamSpeakerOverride) {
+      const speakerCheck = validateSarvamSpeakerForModel(sarvamTtsModelOverride, sarvamSpeakerOverride);
+      if (!speakerCheck.compatible) {
+        throw new HttpError(400, speakerCheck.reason);
+      }
+    }
     const livekitConnection = createLivekitConnection({
       callId,
       scenario,
       languageMode,
       instructions,
-      model: selectedModel
+      model: selectedModel,
+      sarvamTtsModelOverride,
+      sarvamSpeakerOverride
     });
     const dispatchResult = await dispatchLivekitAgent({
       roomName: livekitConnection.roomName,
