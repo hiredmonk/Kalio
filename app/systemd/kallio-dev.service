@@ -1,0 +1,17 @@
+[Unit]
+Description=Kallio Voice Agent (dev)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Kallio-dev/app
+EnvironmentFile=/home/ubuntu/Kallio-dev/app/.env.local
+ExecStart=/usr/bin/node /home/ubuntu/Kallio-dev/app/src/server.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
